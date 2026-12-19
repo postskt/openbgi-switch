@@ -36,6 +36,22 @@ void Bg8_Ctor(Bg8_t* b)
 	b->bmp = -1;
 	b->vecdist = -1;
 	b->table = NULL;
+	b->ox = 0;
+	b->oy = 0;
+}
+
+static void Bg8_SetPos(DispObj_t* o, int x, int y)
+{
+	Bg8_t* b = (Bg8_t*)o;
+	b->ox = x;
+	b->oy = y;
+}
+
+static void Bg8_GetPos(DispObj_t* o, int32_t out[2])
+{
+	Bg8_t* b = (Bg8_t*)o;
+	out[0] = b->ox;
+	out[1] = b->oy;
 }
 
 void Bg8_FreeTable(Bg8_t* b)
@@ -44,13 +60,14 @@ void Bg8_FreeTable(Bg8_t* b)
 	b->table = NULL;
 }
 
-// a screen-sized bitmap; 0 ok, 0x80000001 missing, 0x80000002 not screen sized
+// a bitmap covering at least the screen in the screen's mode; 0 ok, 0x80000001 missing, 0x80000002 unsuitable
 int Bg8_SetBitmap(Bg8_t* b, int bmp)
 {
-	Bmp_t info;
+	Bmp_t info, back;
 	if(!BgGetInfo(&info, bmp))
 		return (int)0x80000001;
-	if(!Bmp_MatchesScreen(&info))
+	Gfx_GetBackBmp(&back);
+	if(info.mode != back.mode || info.w < back.w || info.h < back.h)
 		return (int)0x80000002;
 	b->bmp = bmp;
 	b->gen = BgGen(bmp);
@@ -136,19 +153,33 @@ static int Bg8_SetParam(DispObj_t* o, int no, int a, int c)
 static int Bg8_Render(Background_t* bg, Bmp_t* dst, const Rect_t* local)
 {
 	Bg8_t* b = (Bg8_t*)bg;
-	Bmp_t srcFull, srcCrop, vec;
+	Bmp_t srcFull, srcCrop, vec, back;
+	Rect_t srcRect = *local;
+	int ox = b->ox, oy = b->oy;
 	if(!BgCurrent(&srcFull, b->bmp, b->gen))
 		return 0;
 	if(!BgCurrent(&vec, b->vecdist, b->vecGen))
 		return 0;
+	Gfx_GetBackBmp(&back);
+	if(srcFull.w < back.w || srcFull.h < back.h || vec.w < back.w || vec.h < back.h)
+		return 0;
+	if(ox < 0)
+		ox = 0;
+	if(oy < 0)
+		oy = 0;
+	if(ox + back.w > srcFull.w)
+		ox = srcFull.w - back.w;
+	if(oy + back.h > srcFull.h)
+		oy = srcFull.h - back.h;
+	Rect_Offset(&srcRect, ox, oy);
 	srcCrop = srcFull;
-	Bmp_Crop(&srcCrop, local);
+	Bmp_Crop(&srcCrop, &srcRect);
 	Bmp_Crop(&vec, local);
 	Blit_Ripple(dst, &srcCrop, &srcFull, &vec, b->table);
 	return 1;
 }
 
-BG_VTABLE(Bg8_Vtbl, Bg8_Destroy, DispObj_SetVisible, Background_Invalidate, Background_NopSetPos,
-	DispObj_GetPos, Background_NopSetPos /* setOffset is a no-op too */, Bg8_SetLevel,
+BG_VTABLE(Bg8_Vtbl, Bg8_Destroy, DispObj_SetVisible, Background_Invalidate, Bg8_SetPos,
+	Bg8_GetPos, Background_NopSetPos /* setOffset is a no-op too */, Bg8_SetLevel,
 	DispObj_GetLevel, Bg8_SetParam, DispObj_NopNotify, Background_SetMode,
 	Background_MatchScreenSize, Bg8_Render);

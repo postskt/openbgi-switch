@@ -33,9 +33,11 @@
  */
 #include <string.h>
 
+#include <stdio.h>
 #include "bgi/gfx/text.h"
 #include "bgi/gfx/gfxmgr.h"
 #include "bgi/gfx/bmpmgr.h"
+#include "bgi/gfx/bitmap.h"
 #include "bgi/strutil.h"
 #include "bgi/input.h"
 #include "bgi/sys.h"
@@ -332,6 +334,14 @@ static int WaitTextOut_Step(WaitTextOut_t* w)
 static void WaitTextOut_SetTimer(Wait_t* base, uint32_t ms)
 {
 	WaitTextOut_t* w = (WaitTextOut_t*)base;
+#ifdef __SWITCH__
+	extern int Input_IsSkippingNow(void);
+	if(Input_IsSkippingNow())
+	{
+		Wait_SetTimer(base, 0);
+		return;
+	}
+#endif
 	if(ms && !w->fast && (!w->instant || w->scrolling))
 		Wait_TimerAdd(base, ms);
 	else
@@ -539,23 +549,71 @@ int WaitTextOut_DrawChar(WaitTextOut_t* w, const char* p)
 	return consumed;
 }
 
+/* the default click-wait cursor: the ▼ of the window's font, for the games
+ * whose scripts never set the cursor pictures ("90 98" — the hook chain of
+ * the 1.63-era system scripts does not deliver it here).  Two frames, the
+ * glyph and a blank one, cycled like the script-set pictures; the script
+ * draws the same glyph into its bitmap, so the picture matches the original.
+ * NULL without a font (the caller keeps the script's pictures then). */
+static Bmp_t gDefaultCursor[2];
+static const FontRaster_t* gDefaultCursorFont;
+
+static Bmp_t* WaitTextOut_DefaultCursorItems(WaitTextOut_t* w, int* count)
+{
+	FontInfo_t fi;
+	if(!BmpMgr_FontInfo(gTextBmpMgr, &fi, Window_GetFont(w->win)) || !fi.font)
+	{
+		*count = gTextItemCount;
+		return NULL;
+	}
+	if(gDefaultCursorFont != fi.font)
+	{
+		Glyph_t g;
+		int code = gTextUtf8 ? 0x25bc : gTextGbk ? 0xa1bc : 0x81a5;
+		int i;
+		for(i = 0; i < 2; i++)
+		{
+			BGI_Free(gDefaultCursor[i].pixels);
+			memset(&gDefaultCursor[i], 0, sizeof(Bmp_t));
+		}
+		Bmp_AllocScreen(&gDefaultCursor[0], fi.font->cellW, fi.font->size, 1);
+		memset(gDefaultCursor[0].pixels, 0, (size_t)gDefaultCursor[0].pitch * (size_t)gDefaultCursor[0].h);
+		Text_PaintGlyph(&gDefaultCursor[0], &g, code, fi.font, 0x000000);
+		Bmp_AllocScreen(&gDefaultCursor[1], fi.font->cellW, fi.font->size, 1);
+		memset(gDefaultCursor[1].pixels, 0, (size_t)gDefaultCursor[1].pitch * (size_t)gDefaultCursor[1].h);
+		gDefaultCursorFont = fi.font;
+	}
+	*count = 2;
+	return gDefaultCursor;
+}
+
 /* the "waiting for input" cursor: cycles through the pictures of "90 98"
  * at gCursorInterval ms ("90 99") on window item 0, at the text cursor
- * (plus the class's offset) or at the fixed position of "90 9A".  The
- * first call makes room for the widest picture (a new line, or a scroll
- * first) and drops the fast / instant mode.  Returns 1 once input arrived
- * (the item is hidden then). */
+ * (plus the class's offset) or at the fixed position of "90 9A".  Without
+ * the script's pictures the ▼ of the window's font is drawn instead (see
+ * WaitTextOut_DefaultCursorItems).  The first call makes room for the
+ * widest picture (a new line, or a scroll first) and drops the fast /
+ * instant mode.  Returns 1 once input arrived (the item is hidden then). */
 int WaitTextOut_CursorAnim(WaitTextOut_t* w)
 {
 	int gotInput;
+	Bmp_t* items = gTextItems;
+	int itemCount = gTextItemCount;
+
+	if(itemCount <= 1 && !gTextCursorSet)
+	{
+		Bmp_t* def = WaitTextOut_DefaultCursorItems(w, &itemCount);
+		if(def)
+			items = def;
+	}
 
 	if(w->phase == 0)
 	{
 		uint32_t maxW = 0;
 		int i;
-		for(i = 0; i < gTextItemCount; i++)
-			if(maxW < (uint32_t)gTextItems[i].w)
-				maxW = (uint32_t)gTextItems[i].w;
+		for(i = 0; i < itemCount; i++)
+			if(maxW < (uint32_t)items[i].w)
+				maxW = (uint32_t)items[i].w;
 		if(!Window_CursorFits(w->win, (int)maxW))
 		{
 			if(!Window_NewLine(w->win))
@@ -576,11 +634,11 @@ int WaitTextOut_CursorAnim(WaitTextOut_t* w)
 	gotInput = w->input != 0;
 	if(!gotInput)
 	{
-		SET_TIMER(w, gCursorInterval);
-		if(gTextItemCount > 0)
+		SET_TIMER(w, gCursorInterval > 0 ? (uint32_t)gCursorInterval : 500);
+		if(itemCount > 0)
 		{
-			Bmp_t* item = &gTextItems[w->phase - 1];
-			w->phase += w->phase < gTextItemCount ? 1 : 1 - gTextItemCount;
+			Bmp_t* item = &items[w->phase - 1];
+			w->phase += w->phase < itemCount ? 1 : 1 - itemCount;
 			if(item->pixels)
 			{
 				int x, y;

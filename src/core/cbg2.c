@@ -245,7 +245,13 @@ static uint8_t Sample(float v)
  * libjpeg's jidctflt, columns first into a workspace, then the rows */
 static void Idct(uint8_t out[64], const int16_t* coef, const float* q)
 {
-	float ws[64];
+	// Constant blocks need no butterfly passes.
+    static const int16_t zeros[63]={0};
+    if(!memcmp(coef+1,zeros,sizeof zeros)) {
+        memset(out,Sample(coef[0]*q[0]),64);
+        return;
+    }
+    float ws[64];
 	int c, r;
 	for(c = 0; c < 8; c++)
 	{
@@ -391,9 +397,9 @@ static void AlphaLz(uint8_t* buf, uint32_t bufLen, int pitch, const uint8_t* s, 
 				dy -= 8;
 			n = (tok >> 9) + 3;
 			d = buf + out;
-			src = d + dy * pitch + dx * 4;
-			if(src < buf || src >= buf + bufLen)
-				break;
+			int64_t back=(int64_t)out+dy*pitch+dx*4;
+            if(back<0 || back>=out) break;
+            src=buf+back;
 			while(n-- && out < bufLen)
 			{
 				*d = *src;
@@ -419,16 +425,104 @@ static void AlphaLz(uint8_t* buf, uint32_t bufLen, int pitch, const uint8_t* s, 
 
 // ---- the decoder ------------------------------------------------------------------------------
 
-uint32_t Cbg2_Decode(const void* src, void* dst)
+#ifdef __SWITCH__
+typedef void (*Cbg2StripeFn_t)(int y0, int y1, void* ctx);
+extern void OsSwitch_ParallelBands(int count, Cbg2StripeFn_t fn, void* ctx);
+
+typedef struct
 {
-	const CbgHeader_t* h = (const CbgHeader_t*)src;
+	const uint8_t* stream;
+	const uint8_t* end;
+	const uint8_t* offsets;
+	const CbgNode_t* dcNodes;
+	const CbgNode_t* acNodes;
+	int dcRoot;
+	int acRoot;
+	uint32_t cols;
+	uint32_t padW;
+	uint32_t bmBytes;
+	uint32_t bandCoefs;
+	uint32_t streamLen;
+	const float (*q)[64];
+	uint8_t* buf;
+	int16_t* coefPool[3];
+	int nextSlot;
+    uint32_t rows;
+} Cbg2BandCtx_t;
+
+static void Cbg2Band_Stripe(int r0, int r1, void* pctx)
+{
+	Cbg2BandCtx_t* ctx = (Cbg2BandCtx_t*)pctx;
+	int slot = __atomic_fetch_add(&ctx->nextSlot, 1, __ATOMIC_RELAXED) % 3;
+	int16_t* coef = ctx->coefPool[slot];
+	uint32_t r, c;
+	for(r = (uint32_t)r0; r < (uint32_t)r1; r++)
+	{
+		uint32_t off = U32(ctx->offsets + r * 4), next = r+1<ctx->rows ? U32(ctx->offsets + (r + 1) * 4) : ctx->streamLen, count, len;
+		const uint8_t* band = ctx->stream + off;
+		const uint8_t* bitmap = band;
+		Bits_t b;
+		uint8_t plane[3][64];
+		if(next < off)
+			next = off;
+		count = ReadVarint(band + ctx->bmBytes, ctx->end, &len);
+		if(count > ctx->bandCoefs)
+			count = ctx->bandCoefs;
+		memset(coef, 0, ctx->bandCoefs * sizeof(int16_t));
+		b.p = band + ctx->bmBytes + len;
+		b.len = (next <= ctx->streamLen && next > off + ctx->bmBytes + len ? next : ctx->streamLen) - off - ctx->bmBytes - len;
+		b.pos = 0;
+		b.bit = 0;
+		if(ctx->dcRoot >= 0)
+			DecodeDc(coef, count, &b, ctx->dcNodes, (uint32_t)ctx->dcRoot);
+		if(ctx->acRoot >= 0)
+		{
+			b.p += b.pos;
+			b.len = b.len > b.pos ? b.len - b.pos : 0;
+			b.pos = 0;
+			DecodeAc(coef, count, &b, ctx->acNodes, (uint32_t)ctx->acRoot);
+		}
+		for(c = 0; c < ctx->cols; c++)
+		{
+			int p;
+			if(!(bitmap[c >> 3] & (1u << (c & 7))))
+				continue;
+			for(p = 0; p < 3; p++)
+				Idct(plane[p], coef + ((uint32_t)p * ctx->cols + c) * 64, ctx->q[p ? 1 : 0]);
+			ToBgr(ctx->buf + (r * 8 * ctx->padW + c * 8) * 4, (int)ctx->padW * 4, plane[0], plane[1], plane[2]);
+		}
+	}
+}
+#endif
+
+#include <stdio.h>
+static uint32_t DecodeFailure(uint32_t code,uint32_t size,int line)
+{
+#ifdef __SWITCH__
+    FILE* fp=fopen("sdmc:/bgi_loaderr.log","a");
+    if(fp) {
+        fprintf(fp,"cbg2 line=%d stored=%u rc=%08x\n",line,size,code);
+        fclose(fp);
+    }
+#endif
+    return code;
+}
+
+static uint32_t DecodeBody(const void* src, void* dst, uint32_t srcSize)
+{
+	if(!src || srcSize<48) return DecodeFailure(0x80000003u,srcSize,__LINE__);
+    const CbgHeader_t* h = (const CbgHeader_t*)src;
 	const uint8_t* s = (const uint8_t*)src;
 	const uint8_t *stream, *end;
 	uint8_t* table;
 	uint32_t weights[AC_SYMBOLS], n, i, r, c;
 	uint32_t w = h->width, hgt = h->height, bpp = h->bpp & 0xffffu;
 	uint32_t padW = (w + 7) & ~7u, padH = (hgt + 7) & ~7u, cols = padW / 8, rows = padH / 8;
-	uint32_t bmBytes = (cols + 7) / 8, bandCoefs = cols * 3 * 64, bufLen = padW * padH * 4;
+	uint32_t bmBytes = (cols + 7) / 8, bandCoefs = cols * 3 * 64;
+	uint64_t bufLen64 = (uint64_t)padW * (uint64_t)padH * 4ull;
+	uint32_t bufLen = (uint32_t)bufLen64;
+	if(!dst || w == 0 || hgt == 0 || (bpp != 8 && bpp != 24 && bpp != 32) || bufLen64 == 0 || bufLen64 > ((bpp==32 && padW==w && padH==hgt)?0x10000000ull:0x8000000ull))
+		return DecodeFailure(0x80000003u,srcSize,__LINE__);
 	const uint8_t* offsets;
 	uint32_t streamLen;
 	float q[2][64];
@@ -437,15 +531,15 @@ uint32_t Cbg2_Decode(const void* src, void* dst)
 	int16_t* coef;
 	uint8_t* buf;
 
-	if(h->encLen < 128) // the two quantisation tables must be there
-		return 0x80000003u;
+	if(h->encLen < 128 || h->encLen>srcSize-48) // the two quantisation tables must be there
+		return DecodeFailure(0x80000003u,srcSize,__LINE__);
 	table = (uint8_t*)BGI_Alloc(h->encLen);
 	memcpy(table, s + 0x30, h->encLen);
 	CbgDecrypt(table, h->encLen, h->key);
 	if(!CbgCheck(table, h->encLen, h->sum, h->xor))
 	{
 		BGI_Free(table);
-		return 0x80000004u;
+		return DecodeFailure(0x80000004u,srcSize,__LINE__);
 	}
 	for(i = 0; i < 64; i++)
 	{
@@ -455,9 +549,9 @@ uint32_t Cbg2_Decode(const void* src, void* dst)
 	}
 	BGI_Free(table);
 
-	// the stream: the file size is not in the header, so the readers stop at a generous bound
+	// the stream: bound all readers to the stored entry
 	stream = s + 0x30 + h->encLen;
-	streamLen = 0x7fffffffu;
+	streamLen = srcSize-48-h->encLen;
 	end = stream + streamLen;
 	n = 0;
 	for(i = 0; i < DC_SYMBOLS; i++)
@@ -476,78 +570,222 @@ uint32_t Cbg2_Decode(const void* src, void* dst)
 	}
 	acNodes = (CbgNode_t*)BGI_Alloc(sizeof(CbgNode_t) * (2 * AC_SYMBOLS - 1));
 	acRoot = BuildTree(acNodes, weights, AC_SYMBOLS);
-	offsets = stream + n; // rows + 1 little-endian u32, relative to `stream`
-
-	memcpy(dst, s + 0x10, 0x10); // the in-memory image header, as for version 1
-	buf = (uint8_t*)BGI_Alloc(bufLen);
+	// Some 24-bit assets omit the unused alpha offset. Only 32-bit
+    // images need a trailing entry. Never read the next band past the table.
+    uint32_t tableBytes=4*(rows+(bpp==32));
+    if(streamLen<=bmBytes || streamLen-n<tableBytes) goto badOffsets;
+    offsets=stream+n;
+    for(r=0;r<rows;r++) {
+        uint32_t off=U32(offsets+4*r);
+        if(off>streamLen-bmBytes-1) goto badOffsets;
+    }
+    if(bpp==32) {
+        uint32_t alpha=U32(offsets+4*rows);
+        if(alpha!=UINT32_MAX && alpha!=streamLen && alpha>streamLen-4) goto badOffsets;
+    }
+    goto offsetsValid;
+badOffsets:
+#ifdef __SWITCH__
+    {
+        FILE* fp=fopen("sdmc:/bgi_loaderr.log","a");
+        if(fp) {
+            fprintf(fp,"CBG2 %ux%u %u bpp stream=%u weights=%u first=%u last=%u alpha=%u\n",w,hgt,bpp,streamLen,n,
+              streamLen-n>=4?U32(stream+n):0,streamLen-n>=4*rows?U32(stream+n+4*(rows-1)):0,
+              streamLen-n>=4*(rows+1)?U32(stream+n+4*rows):0);
+            fclose(fp);
+        }
+    }
+#endif
+    BGI_Free(dcNodes);
+    BGI_Free(acNodes);
+    return DecodeFailure(0x80000003u,srcSize,__LINE__);
+offsetsValid:
+    memcpy(dst, s + 0x10, 0x10); // the in-memory image header, as for version 1
+	int direct = bpp==32 && padW==w && padH==hgt;
+    buf = direct ? (uint8_t*)dst+16 : (uint8_t*)BGI_Alloc(bufLen);
 	memset(buf, 0, bufLen);
-	coef = (int16_t*)BGI_Alloc(bandCoefs * sizeof(int16_t));
 
-	for(r = 0; r < rows; r++)
+#ifdef __SWITCH__
+	if((uint64_t)w * (uint64_t)hgt > 512u * 512u && rows >= 3)
 	{
-		uint32_t off = U32(offsets + r * 4), next = U32(offsets + (r + 1) * 4), count, len;
-		const uint8_t* band = stream + off;
-		const uint8_t* bitmap = band;
-		Bits_t b;
-		uint8_t plane[3][64];
-		if(next < off)
-			next = off; // the last band of a 24-bit image is followed by 0xffffffff
-		count = ReadVarint(band + bmBytes, end, &len);
-		if(count > bandCoefs)
-			count = bandCoefs;
-		memset(coef, 0, bandCoefs * sizeof(int16_t));
-		b.p = band + bmBytes + len;
-		b.len = next > off + bmBytes + len ? next - off - bmBytes - len : streamLen;
-		b.pos = 0;
-		b.bit = 0;
-		if(dcRoot >= 0)
-			DecodeDc(coef, count, &b, dcNodes, (uint32_t)dcRoot);
-		if(acRoot >= 0)
+		Cbg2BandCtx_t bctx = {
+			stream, end, offsets, dcNodes, acNodes, dcRoot, acRoot,
+			cols, padW, bmBytes, bandCoefs, streamLen, q, buf,
+			{NULL, NULL, NULL}, 0};
+		for(i = 0; i < 3; i++)
+			bctx.coefPool[i] = (int16_t*)BGI_Alloc(bandCoefs * sizeof(int16_t));
+		bctx.rows=rows;
+        OsSwitch_ParallelBands((int)rows, Cbg2Band_Stripe, &bctx);
+		for(i = 0; i < 3; i++)
+			BGI_Free(bctx.coefPool[i]);
+		coef = NULL;
+	}
+	else
+#endif
+	{
+		coef = (int16_t*)BGI_Alloc(bandCoefs * sizeof(int16_t));
+		for(r = 0; r < rows; r++)
 		{
-			b.p += b.pos;
-			b.len = b.len > b.pos ? b.len - b.pos : 0;
+			uint32_t off = U32(offsets + r * 4), next = r+1<rows ? U32(offsets + (r + 1) * 4) : streamLen, count, len;
+			const uint8_t* band = stream + off;
+			const uint8_t* bitmap = band;
+			Bits_t b;
+			uint8_t plane[3][64];
+			if(next < off)
+				next = off; // the last band of a 24-bit image is followed by 0xffffffff
+			count = ReadVarint(band + bmBytes, end, &len);
+			if(count > bandCoefs)
+				count = bandCoefs;
+			memset(coef, 0, bandCoefs * sizeof(int16_t));
+			b.p = band + bmBytes + len;
+			b.len = (next <= streamLen && next > off + bmBytes + len ? next : streamLen) - off - bmBytes - len;
 			b.pos = 0;
-			DecodeAc(coef, count, &b, acNodes, (uint32_t)acRoot);
-		}
-		for(c = 0; c < cols; c++)
-		{
-			int p;
-			if(!(bitmap[c >> 3] & (1u << (c & 7))))
-				continue;
-			for(p = 0; p < 3; p++)
-				Idct(plane[p], coef + ((uint32_t)p * cols + c) * 64, q[p ? 1 : 0]);
-			ToBgr(buf + (r * 8 * padW + c * 8) * 4, (int)padW * 4, plane[0], plane[1], plane[2]);
+			b.bit = 0;
+			if(dcRoot >= 0)
+				DecodeDc(coef, count, &b, dcNodes, (uint32_t)dcRoot);
+			if(acRoot >= 0)
+			{
+				b.p += b.pos;
+				b.len = b.len > b.pos ? b.len - b.pos : 0;
+				b.pos = 0;
+				DecodeAc(coef, count, &b, acNodes, (uint32_t)acRoot);
+			}
+			for(c = 0; c < cols; c++)
+			{
+				int p;
+				if(!(bitmap[c >> 3] & (1u << (c & 7))))
+					continue;
+				for(p = 0; p < 3; p++)
+					Idct(plane[p], coef + ((uint32_t)p * cols + c) * 64, q[p ? 1 : 0]);
+				ToBgr(buf + (r * 8 * padW + c * 8) * 4, (int)padW * 4, plane[0], plane[1], plane[2]);
+			}
 		}
 	}
 
 	if(bpp == 32)
 	{
 		uint32_t off = U32(offsets + rows * 4);
-		const uint8_t* a = stream + off;
+		if(off==streamLen) off=UINT32_MAX;
+        const uint8_t* a = off==UINT32_MAX ? NULL : stream + off;
 		uint32_t mode = off != 0xffffffffu ? U32(a) : 0;
 		if(mode == 1)
-			AlphaLz(buf, bufLen, (int)padW * 4, a + 4, streamLen);
+			AlphaLz(buf, bufLen, (int)padW * 4, a + 4, streamLen-off-4);
 		else // mode 2 (a Huffman coded plane) is not implemented: opaque
 			for(i = 3; i < bufLen; i += 4)
 				buf[i] = 0xff;
 	}
 
-	{ // the padded 32-bit rows to the tightly packed output
+	if(!direct) { // the padded 32-bit rows to the tightly packed output
 		uint8_t* d = (uint8_t*)dst + 0x10;
 		uint32_t y, x, bytes = bpp / 8;
-		for(y = 0; y < hgt; y++)
+		if(bytes == 4)
 		{
-			const uint8_t* row = buf + y * padW * 4;
-			for(x = 0; x < w; x++, row += 4)
+			size_t rowBytes = (size_t)w * 4;
+			for(y = 0; y < hgt; y++)
+				memcpy(d + y * rowBytes, buf + y * (size_t)padW * 4, rowBytes);
+		}
+		else
+		{
+			for(y = 0; y < hgt; y++)
 			{
-				memcpy(d, row, bytes);
-				d += bytes;
+				const uint8_t* row = buf + y * padW * 4;
+				if(bytes==3) {
+                    for(x=0;x<w;x++,row+=4,d+=3) {
+                        d[0]=row[0];d[1]=row[1];d[2]=row[2];
+                    }
+                } else {
+                    for(x=0;x<w;x++,row+=4) *d++=row[0];
+                }
 			}
 		}
 	}
-	BGI_Free(coef);
-	BGI_Free(buf);
+	if(coef)
+		BGI_Free(coef);
+	if(!direct) BGI_Free(buf);
 	BGI_Free(acNodes);
 	BGI_Free(dcNodes);
 	return 0;
+}
+
+#ifdef __SWITCH__
+#include <stdlib.h>
+extern uint32_t OS_TicksMs(void);
+// One short-lived packed 24-bit background. A repeat consumes the entry.
+static unsigned char *recent, recentLock;
+static uint32_t recentSize, recentTime;
+void Cbg2_ExpireRecent(uint32_t now)
+{
+    if(__atomic_test_and_set(&recentLock,__ATOMIC_ACQUIRE)) return;
+    if(recent && (int32_t)(now-recentTime)>=3000) {
+        free(recent); recent=NULL;
+    }
+    __atomic_clear(&recentLock,__ATOMIC_RELEASE);
+}
+static uint32_t DecodeLarge(const void *src,void *dst,uint32_t n,uint32_t bytes)
+{
+    if(__atomic_test_and_set(&recentLock,__ATOMIC_ACQUIRE))
+        return DecodeBody(src,dst,n);
+    unsigned char *prev=recent;
+    int hit=prev && n==recentSize && !memcmp(prev,src,n);
+    recent=NULL;
+    __atomic_clear(&recentLock,__ATOMIC_RELEASE);
+    if(hit) memcpy(dst,prev+n,bytes);
+    free(prev);
+    if(hit) return 0;
+    uint32_t rc=DecodeBody(src,dst,n);
+    if(rc) return rc;
+    if(!__atomic_test_and_set(&recentLock,__ATOMIC_ACQUIRE)) {
+        if(!recent && (recent=malloc(n+bytes))!=NULL) {
+            memcpy(recent,src,n);
+            memcpy(recent+n,dst,bytes);
+            recentSize=n; recentTime=OS_TicksMs();
+        }
+        __atomic_clear(&recentLock,__ATOMIC_RELEASE);
+    }
+    return 0;
+}
+#endif
+
+uint32_t Cbg2_Decode(const void* src, void* dst, uint32_t srcSize)
+{
+#ifdef __SWITCH__
+    if(src && dst && srcSize>65536 && srcSize<=2097152) {
+        const CbgHeader_t *h=src;
+        uint64_t bytes=16ull+3ull*h->width*h->height;
+        if((h->bpp&65535)==24 && bytes>=8388608 && bytes+srcSize<=16777216)
+            return DecodeLarge(src,dst,srcSize,(uint32_t)bytes);
+    }
+    // A single solid image needs only its packed key, header and one pixel.
+    static unsigned char key[65536],header[16],lock;
+    static uint32_t length;
+    static unsigned char solid;
+    if(src && dst && srcSize>=48 && srcSize<=sizeof key) {
+        uint16_t wh[2]; memcpy(wh,(const unsigned char*)src+16,4);
+        unsigned count=(unsigned)wh[0]*wh[1];
+        if(count>=262144 && count<=4096u*4096u && (((const CbgHeader_t*)src)->bpp&0xffff)==24) {
+            if(!__atomic_test_and_set(&lock,__ATOMIC_ACQUIRE)) {
+                int hit=length==srcSize && !memcmp(key,src,length);
+                unsigned char value=solid;
+                if(hit) memcpy(dst,header,16);
+                __atomic_clear(&lock,__ATOMIC_RELEASE);
+                unsigned char *out=(unsigned char*)dst+16;
+                if(hit) {
+                    memset(out,value,3*count);
+                    return 0;
+                }
+                uint32_t rc=DecodeBody(src,dst,srcSize);
+                if(rc) return rc;
+                value=out[0];
+                if(!memcmp(out,out+1,3*count-1) &&
+                    !__atomic_test_and_set(&lock,__ATOMIC_ACQUIRE)) {
+                    memcpy(key,src,srcSize);length=srcSize;
+                    memcpy(header,dst,16);solid=value;
+                    __atomic_clear(&lock,__ATOMIC_RELEASE);
+                }
+                return 0;
+            }
+        }
+    }
+#endif
+    return DecodeBody(src,dst,srcSize);
 }

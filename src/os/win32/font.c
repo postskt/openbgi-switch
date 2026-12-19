@@ -238,6 +238,14 @@ OsFont_t* OS_FontOpen(const char* face, int height, int width, int bold, int ita
 	WCHAR wface[0x100];
 	HFONT font;
 	Win32_ToWide(face, wface, (int)BGI_COUNTOF(wface));
+	// a Chinese-patched game has no Japanese fonts: the patched executables render with 黑体 (SimHei) in the GB2312 charset
+	if(gOsTextGbk)
+	{
+		lstrcpyW(wface, L"黑体");
+		font = CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_THIN, italic ? 1 : 0, 0, 0, GB2312_CHARSET,
+			OUT_TT_PRECIS, 0, PROOF_QUALITY, FIXED_PITCH, wface);
+		return FontNew(font, 8);
+	}
 	font = CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_THIN, italic ? 1 : 0, 0, 0, SHIFTJIS_CHARSET,
 		OUT_TT_PRECIS, 0, PROOF_QUALITY, FIXED_PITCH, wface);
 	return FontNew(font, 8);
@@ -251,6 +259,13 @@ OsFont_t* OS_FontOpenMono(const char* face, int size, int bold)
 	WCHAR wface[0x100];
 	HFONT font;
 	Win32_ToWide(face, wface, (int)BGI_COUNTOF(wface));
+	if(gOsTextGbk)
+	{
+		lstrcpyW(wface, L"黑体");
+		font = CreateFontW(size, size / 2, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0, GB2312_CHARSET,
+			OUT_DEFAULT_PRECIS, 0, DRAFT_QUALITY, FIXED_PITCH | FF_ROMAN, wface);
+		return FontNew(font, 1);
+	}
 	font = CreateFontW(size, size / 2, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0, SHIFTJIS_CHARSET,
 		OUT_DEFAULT_PRECIS, 0, DRAFT_QUALITY, FIXED_PITCH | FF_ROMAN, wface);
 	return FontNew(font, 1);
@@ -277,7 +292,9 @@ void OS_FontClose(OsFont_t* f)
 
 /* The character (`len` bytes) as UTF-16 into wide[2]; the units, 1 or 2.
  * Shift-JIS bytes go through code page 932, which is the conversion
- * TextOutA makes for a SHIFTJIS_CHARSET font; with the text encoding set
+ * TextOutA makes for a SHIFTJIS_CHARSET font; in GBK mode (the
+ * Chinese-patched games) they go through code page 936, as the patched
+ * executables' GB2312_CHARSET fonts do; with the text encoding set
  * to UTF-8 the bytes are decoded to one code point, as the original's
  * 1.653+ renderer does with MultiByteToWideChar(65001) (a surrogate pair
  * above U+FFFF). */
@@ -296,9 +313,9 @@ static int FontCharWide(const char* sjis, int len, WCHAR* wide)
 		wide[0] = (WCHAR)cp;
 		return 1;
 	}
-	wn = MultiByteToWideChar(WIN32_CP_SJIS, 0, sjis, len, wide, 2);
+	wn = MultiByteToWideChar(gOsTextGbk ? WIN32_CP_GBK : WIN32_CP_SJIS, 0, sjis, len, wide, 2);
 	if(wn <= 0)
-	{ // an empty or over-long character, or no code page 932: the first byte as it is
+	{ // an empty or over-long character, or no code page 932/936: the first byte as it is
 		wide[0] = (WCHAR)(len > 0 ? (uint8_t)sjis[0] : ' ');
 		wn = 1;
 	}

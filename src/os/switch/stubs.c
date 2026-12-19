@@ -21,6 +21,16 @@ int OS_MessageBox(const char* text, const char* caption, uint32_t flags)
 	else if(flags & OS_MB_ICONWARNING)
 		sdlFlags = SDL_MESSAGEBOX_WARNING;
 
+	{
+		FILE* efp = fopen("sdmc:/bgi_error.txt", "a");
+		if(efp)
+		{
+			fprintf(efp, "[MsgBox] title=%s | msg=%s | raw=%s\n", uTitle, uMsg, text ? text : "");
+			fflush(efp);
+			fclose(efp);
+		}
+	}
+
 	SDL_ShowSimpleMessageBox(sdlFlags, uTitle, uMsg, gSwitch.window);
 	return OS_IDOK;
 }
@@ -311,3 +321,28 @@ void OS_PipeProcStop(OsPipeProc_t* p)
 {
 	BGI_UNUSED(p);
 }
+
+/* EGL stubs so libSDL2.a can link without libEGL/libglapi/libstdc++ (no TEXTREL) */
+void* eglGetDisplay(void* d) { (void)d; return 0; }
+void* eglGetPlatformDisplay(unsigned int p, void* d, const int* a) { (void)p; (void)d; (void)a; return 0; }
+unsigned int eglInitialize(void* d, int* maj, int* min) { (void)d; (void)maj; (void)min; return 0; }
+unsigned int eglTerminate(void* d) { (void)d; return 0; }
+void* eglGetProcAddress(const char* name) { (void)name; return 0; }
+unsigned int eglChooseConfig(void* d, const int* a, void** c, int s, int* n) { (void)d; (void)a; (void)c; (void)s; (void)n; return 0; }
+unsigned int eglGetConfigAttrib(void* d, void* c, int a, int* v) { (void)d; (void)c; (void)a; (void)v; return 0; }
+void* eglCreateContext(void* d, void* c, void* s, const int* a) { (void)d; (void)c; (void)s; (void)a; return 0; }
+unsigned int eglDestroyContext(void* d, void* ctx) { (void)d; (void)ctx; return 0; }
+void* eglCreateWindowSurface(void* d, void* c, void* w, const int* a) { (void)d; (void)c; (void)w; (void)a; return 0; }
+unsigned int eglDestroySurface(void* d, void* s) { (void)d; (void)s; return 0; }
+unsigned int eglMakeCurrent(void* d, void* dr, void* rd, void* ctx) { (void)d; (void)dr; (void)rd; (void)ctx; return 0; }
+unsigned int eglSwapBuffers(void* d, void* s) { (void)d; (void)s; return 0; }
+unsigned int eglSwapInterval(void* d, int i) { (void)d; (void)i; return 0; }
+unsigned int eglWaitNative(int e) { (void)e; return 0; }
+unsigned int eglWaitGL(void) { return 0; }
+unsigned int eglBindAPI(unsigned int api) { (void)api; return 0; }
+unsigned int eglQueryAPI(void) { return 0; }
+const char* eglQueryString(void* d, int n) { (void)d; (void)n; return 0; }
+int eglGetError(void) { return 0x3000; }
+void* eglCreatePbufferSurface(void* d, void* c, const int* a) { (void)d; (void)c; (void)a; return 0; }
+
+

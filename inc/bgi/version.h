@@ -61,6 +61,8 @@ typedef enum EngineGen
 	GEN_1_662,    // yumahorome
 	GEN_1_667,    // arcana
 	GEN_1_669,    // haruyome
+	GEN_1_670,    // amachoco3 (2023-10)
+	GEN_1_687,    // triple_pairing (2026)
 	GEN_COUNT
 } EngineGen_t;
 #define GEN_FIRST GEN_1_58

@@ -138,9 +138,22 @@ uint32_t GAlloc(uint32_t size)
 				if(!p->blocks[j])
 				{
 					uint32_t slot = (uint32_t)j;
+					uint32_t rptr;
 					p->blocks[j] = (uint8_t*)BGI_Calloc(size ? size : 1);
-					return ((p->firstTag + (slot >> (26 - p->bits))) << 26) |
+					rptr = ((p->firstTag + (slot >> (26 - p->bits))) << 26) |
 						((slot & ((1u << (26 - p->bits)) - 1u)) << p->bits);
+					{
+						static int s_gallocLog = 0;
+						if(s_gallocLog < 10)
+						{
+							extern void OsSwitch_BootLog(const char* msg);
+							char gbuf[96];
+							snprintf(gbuf, sizeof(gbuf), "[GAlloc] #%d size=0x%X -> ptr=0x%08X", s_gallocLog, (unsigned)size, (unsigned)rptr);
+							OsSwitch_BootLog(gbuf);
+							s_gallocLog++;
+						}
+					}
+					return rptr;
 				}
 		}
 		return 0;

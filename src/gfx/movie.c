@@ -54,6 +54,17 @@ int Movie_Stop(void)
  * for the next stop); any other failure returns 0. */
 int Movie_Play(int32_t* outLength, const char* path, int x, int y, int w, int h)
 {
+#if 0
+	{
+		FILE* fp = ((FILE*)0);
+		if(fp)
+		{
+			fprintf(fp, "[Movie_Play] path=%s\n", path ? path : "(null)");
+			fflush(fp);
+			fclose(fp);
+		}
+	}
+#endif
 	Bmp_t scaled;
 	Rect_t r, m;
 	int32_t volume = gMovieVolume;
@@ -132,9 +143,24 @@ int Movie_SetVolume(uint32_t v)
 }
 
 // every pass of the scheduler: the ffmpeg player shows its due frame; its end is the graph's EC_COMPLETE
+#ifdef __SWITCH__
+#include "bgi/os.h"
+// A movie can finish on a black frame and the following menu can be
+// entirely static. Re-submit the current surface after the transition.
+static uint32_t movieRestored;
+static unsigned restoreStep;
+#endif
 void Movie_Tick(void)
 {
-	if(gMovieFx && gMoviePlaying && !MovieFx_Tick())
+	#ifdef __SWITCH__
+    if(gMoviePlaying) restoreStep=0;
+    if(restoreStep && OS_TicksMs()-movieRestored>=restoreStep*1500u) {
+        extern void OsSwitch_ForcePresent(void);
+        OsSwitch_ForcePresent();
+        if(++restoreStep>4) restoreStep=0;
+    }
+#endif
+    if(gMovieFx && gMoviePlaying && !MovieFx_Tick())
 		Movie_OnEvent(1);
 }
 
@@ -149,6 +175,10 @@ void Movie_OnEvent(int completed)
 	if(!gMoviePlaying)
 	{
 		Movie_Stop();
-		Window_Repaint();
+        Window_Repaint();
+#ifdef __SWITCH__
+        movieRestored=OS_TicksMs();
+        restoreStep=1;
+#endif
 	}
 }

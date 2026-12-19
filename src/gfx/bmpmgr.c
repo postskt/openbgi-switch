@@ -86,12 +86,12 @@ int BmpMgr_Generation(BmpMgr_t* m, int no)
  * invalid slot number, a mode above 6 or a failed allocation.  The old
  * bitmap is freed before the mode is checked, so a bad mode still empties
  * the slot. */
-int BmpMgr_Create(BmpMgr_t* m, int no, int w, int h, int mode)
+static int CreateStorage(BmpMgr_t* m, int no, int w, int h, int mode, uint8_t* raw)
 {
 	BmpSlot_t* s;
 	int gen, bpp, pitch;
 	uint8_t* pixels;
-	if(no < 0 || no >= m->count)
+	if(no < 0 || no >= m->count || w <= 0 || h <= 0 || w>32768 || h>32768)
 		return 0;
 	// a slot that is re-created keeps its generation only with "90 0B"
 	gen = BmpMgr_Generation(m, no);
@@ -101,11 +101,58 @@ int BmpMgr_Create(BmpMgr_t* m, int no, int w, int h, int mode)
 	if((uint32_t)mode > 6u)
 		return 0;
 	s = &m->slots[no];
+	s->baseW = s->baseH = -1;
 	bpp = ModeBytes(mode);
 	pitch = bpp * w;
+	{
+		uint64_t total = (uint64_t)pitch * (uint64_t)h;
+		if(w <= 0 || h <= 0 || w > 32768 || h > 32768 || total == 0 || total > 0x10000000ull)
+		{
+#ifdef __SWITCH__
+			static int s_badWhLog = 0;
+			if(s_badWhLog < 10)
+			{
+				FILE* efp = fopen("sdmc:/bgi_oom.txt", "a");
+				if(efp)
+				{
+					fprintf(efp, "[BmpMgr_Reject] w=%d h=%d mode=%d pitch=%d ret0=%p\n",
+						w, h, mode, pitch, __builtin_return_address(0));
+					fflush(efp);
+					fclose(efp);
+				}
+				s_badWhLog++;
+			}
+#endif
+			return 0;
+		}
+	}
+#ifdef __SWITCH__
+	{
+		uint32_t sz = (uint32_t)(pitch * h);
+		if(sz > 0x10000000u || w < 0 || h < 0 || w > 16384 || h > 16384)
+		{
+			FILE* efp = fopen("sdmc:/bgi_oom.txt", "a");
+			if(efp)
+			{
+				fprintf(efp, "[BmpMgr_AllocSlot] w=%d h=%d mode=%d pitch=%d n=%u ret0=%p\n",
+					w, h, mode, pitch, (unsigned)sz, __builtin_return_address(0));
+				fflush(efp);
+				fclose(efp);
+			}
+		}
+	}
+#endif
 	s->buf = (PixBuf_t*)BGI_Alloc(sizeof(PixBuf_t));
 	PixBuf_Ctor(s->buf);
-	pixels = PixBuf_Alloc(s->buf, (uint32_t)(pitch * h));
+	if(raw) {
+        // The owned allocation includes its 16-byte raw image header.
+        s->buf->data=raw;
+        s->buf->size=(uint32_t)(pitch*h)+16;
+        s->buf->allocated=1;
+        pixels=raw+16;
+    } else {
+        pixels = PixBuf_Alloc(s->buf, (uint32_t)(pitch * h));
+    }
 	s->bmp.pixels = pixels;
 	if(!pixels)
 	{
@@ -123,10 +170,22 @@ int BmpMgr_Create(BmpMgr_t* m, int no, int w, int h, int mode)
 	return 1;
 }
 
+int BmpMgr_Create(BmpMgr_t* m,int no,int w,int h,int mode)
+{
+    return CreateStorage(m,no,w,h,mode,NULL);
+}
+
+int BmpMgr_AdoptRaw(BmpMgr_t* m,int no,int w,int h,int mode,uint8_t* raw)
+{
+    if(!raw || !CreateStorage(m,no,w,h,mode,raw)) return 0;
+    Bmp_Uncomposite(&m->slots[no].bmp);
+    return 1;
+}
+
 // the descriptor of the bitmap in slot `no` into *out; 1 when the slot is in use
 int BmpMgr_GetInfo(BmpMgr_t* m, Bmp_t* out, int no)
 {
-	if(no < 0 || no >= m->count || !m->slots[no].buf)
+	if(!m || !out || no < 0 || no >= m->count || !m->slots[no].buf)
 		return 0;
 	*out = m->slots[no].bmp;
 	return 1;
@@ -135,7 +194,7 @@ int BmpMgr_GetInfo(BmpMgr_t* m, Bmp_t* out, int no)
 // the slot need not hold a bitmap: any valid number takes the size
 int BmpMgr_SetBaseSize(BmpMgr_t* m, int no, int w, int h)
 {
-	if(no < 0 || no >= m->count)
+	if(no < 0 || no >= m->count || w <= 0 || h <= 0)
 		return 0;
 	m->slots[no].baseW = w;
 	m->slots[no].baseH = h;

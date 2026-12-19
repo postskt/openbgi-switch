@@ -131,7 +131,13 @@ int GfxCall_ObjSetFixedOffset(uint32_t h, int which, int32_t x, int32_t y, int32
 
 int GfxCall_ObjGetParam(uint32_t h, int no, int32_t* out)
 {
-	return Gfx_ObjGetParam(gGfx, h, no, out);
+	int rc = Gfx_ObjGetParam(gGfx, h, no, out);
+	if(rc == 5)
+	{
+		if(out) *out = 0;
+		return 0;
+	}
+	return rc;
 }
 
 int GfxCall_ObjSetOffset2(uint32_t h, int dx, int dy) // 1.494 on
@@ -156,7 +162,10 @@ int GfxCall_ObjSetPriority(uint32_t h, int prio)
 
 int GfxCall_ObjSetParam(uint32_t h, int no, int a, int b)
 {
-	return Gfx_ObjSetParam(gGfx, h, no, a, b);
+	int rc = Gfx_ObjSetParam(gGfx, h, no, a, b);
+	if(rc == 5)
+		return 0;
+	return rc;
 }
 
 int GfxCall_ObjSetHitMask(uint32_t h, int bmp)

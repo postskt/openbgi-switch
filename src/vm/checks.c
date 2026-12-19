@@ -15,6 +15,7 @@
 #include "bgi/vm.h"
 #include "bgi/error.h"
 #include "bgi/msg.h"
+#include "bgi/sound.h"
 #include "bgi/gfx/bmpops.h"
 
 // format the message `fmt` with the offending value `v` and raise it on thread `t`
@@ -26,9 +27,9 @@
 		ScriptError(msg_, (t));    \
 	} while(0)
 
-void CheckSeSlot(uint32_t slot, Thread_t* t) // 0.. 63: a sound-effect slot
+void CheckSeSlot(uint32_t slot, Thread_t* t) // 0.. 127: a sound-effect slot (the 1.659 build checks < 0x80)
 {
-	if(slot >= 0x40)
+	if(slot >= SE_SLOTS)
 		CHECK_ERROR(t, MSG_BAD_SE_SLOT, (int)slot);
 }
 

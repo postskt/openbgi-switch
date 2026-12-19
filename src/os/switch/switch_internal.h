@@ -39,7 +39,7 @@
 #define SWITCH_SCREEN_WIDTH   1280
 #define SWITCH_SCREEN_HEIGHT  720
 
-#define SWITCH_DEFAULT_SAVES_DIR "sdmc:/switch/openbgi/saves"
+#define SWITCH_DEFAULT_SAVES_DIR "sdmc:/switch/fortune_arterial"
 #define SWITCH_DEFAULT_ROMFS_DIR "romfs:/"
 
 typedef struct SwitchContext
@@ -56,6 +56,10 @@ typedef struct SwitchContext
 	bool audioStarted;
 	OsAudioFill_t audioFill;
 	void* audioUser;
+
+	/* 打开的手柄：SDL 只有在 SDL_GameControllerOpen 之后才发
+	 * SDL_CONTROLLERBUTTON* 事件，没打开就等于没有手柄输入 */
+	SDL_GameController* pads[4];
 
 	bool romfsMounted;
 	bool alive;
@@ -84,9 +88,17 @@ void OsSwitch_Path(const char* win, char* out, size_t n);
 void OsSwitch_PathForWrite(const char* win, char* out, size_t n);
 void OsSwitch_SjisToUtf8(const char* sjis, char* out, size_t n);
 uint32_t OsSwitch_SjisChar(uint16_t code);
+uint32_t OsSwitch_GbkChar(uint16_t code); // GBK (code page 936, the Chinese-patched games) double-byte code to Unicode
 int OsSwitch_UnicodeToSjis(uint32_t cp, char out[2]);
 void OsSwitch_EnsureDir(const char* path);
 void OsSwitch_WindowPresent(void);
 void OsSwitch_FontShutdown(void);
+void OsSwitch_PadsInit(void);
+void OsSwitch_PadsShutdown(void);
+void OsSwitch_BootLog(const char* msg);
+void OsSwitch_BootLogClose(void);
+void OsSwitch_SetGameSavesDir(const char* sub);
+void OsSwitch_InvalidateSdmcCache(void);
+void OsSwitch_RemoveSaveFile(const char* rel);
 
 #endif /* BGI_OS_SWITCH_INTERNAL_H */

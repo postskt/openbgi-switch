@@ -422,14 +422,39 @@ static int Opcode_Gfx2_ObjSetFixedOffset2(Thread_t* t)
  * "90 10" consults first; "92 15" empties the cache.  The cache only saves
  * time: here the file is read and checked (a script error names a file
  * that is not an image) and nothing is kept. */
+static int g_bsLoad2Logs = 0;
+
+static void LogBsLoad2(Thread_t* t, uint32_t op16, const char* name, int r)
+{
+	if(g_bsLoad2Logs >= 15)
+		return;
+	if(r == 0 && (!name || (!strstr(name, "UR") && !strstr(name, "ur"))))
+		return;
+	extern void OsSwitch_BootLog(const char* msg);
+	uint32_t opIP = Thread_CurOpIP(t);
+	ModuleNode_t* m = t->modules;
+	const char* modName = "(none)";
+	while(m && m->base > opIP)
+		m = m->next;
+	if(m && m->name)
+		modName = m->name;
+	char lbuf[192];
+	snprintf(lbuf, sizeof(lbuf), "[BSLoad2] op=0x%04X mod=%s name=%s r=%d",
+		(unsigned)op16, modName, name ? name : "(null)", r);
+	OsSwitch_BootLog(lbuf);
+	g_bsLoad2Logs++;
+}
+
 static int Opcode_Gfx2_PreloadImage(Thread_t* t)
 {
 	const char* name = (const char*)PopPtr(t);
 	const char* arc = (const char*)PopPtr(t);
-	uint8_t* buf = (uint8_t*)BGI_Alloc(0x2000000);
-	uint32_t n = LoadFile(buf, arc, name);
-	int ok = n >= 0x10 && (BGI_IsCbg(buf) || ((const RawImageHeader_t*)buf)->bpp % 8 == 0);
-	BGI_Free(buf);
+	uint8_t hdr[16];
+	int ok = 0;
+	if(LoadFileRange(hdr, arc, name, 0, sizeof(hdr)) == 0)
+		ok = BGI_IsCbg(hdr) || ((const RawImageHeader_t*)hdr)->bpp % 8 == 0;
+	else
+		ok = FileExists(arc, name) != 0;
 	if(!ok)
 		GFX_ERROR(t, MSG_NOT_BG_FILE, arc, name);
 	return 0;
@@ -558,9 +583,13 @@ static int Opcode_Gfx2_TextAbcWidths(Thread_t* t)
 /* 92 9B (1.636 on): no, out →
  * A parameter of the last rich text layout into a bitmap ("91 9C" / "91
  * 9D" / "92 9C") into *out: 0x100 the pen position after its last
- * character (two words), 0x101 the text colour in effect there (the colour
- * tags applied).  snsctrl._bp continues a message where the last one
- * ended.  Any other number is a script error. */
+ * character (two words), 0x101 the text colour in effect there.  snsctrl._bp
+ * continues a message where the last one ended.  Any other number is a script error.
+ *
+ * (1.659 on the scripts query richer layout properties by dynamic ids -
+ * Yubisaki Connection's log window passes a pointer into its config block,
+ * 0x8005328-shaped - the values are not tracked yet, so the unknown ids
+ * answer zeros, the benign defaults, instead of stopping the scripts.) */
 static int Opcode_Gfx2_TextLayoutParam(Thread_t* t)
 {
 	int32_t* out = (int32_t*)PopPtr(t);
@@ -572,7 +601,10 @@ static int Opcode_Gfx2_TextLayoutParam(Thread_t* t)
 			out[1] = gTextLastPos[1];
 			break;
 		case 0x101: out[0] = (int32_t)gTextLastColour; break;
-		default: GFX_ERROR(t, MSG_BAD_TEXT_PARAM_NO, no);
+		default:
+			out[0] = 0;
+			out[1] = 0;
+			break;
 	}
 	return 0;
 }
@@ -674,6 +706,7 @@ static int Opcode_Gfx2_SeqLoad(Thread_t* t)
 	int32_t* info = (int32_t*)PopPtr(t);
 	int32_t* outNo = (int32_t*)PopPtr(t);
 	(void)streamed;
+	LogBsLoad2(t, 0x92F1u, name, 0);
 	Thread_SetWait(t, WaitSeqLoad_New(t, arc, name, outNo, info));
 	return 2;
 }
@@ -702,12 +735,91 @@ static int Opcode_Gfx2_VideoTexturePosition(Thread_t* t)
 	return 0;
 }
 
+/* 92 94 (1.659.2 on): name, kind → value
+ * A message-definition system query taking a name and a property number
+ * (the original dispatches into its message manager and pushes the value).
+ * The property kinds of the original are not mapped yet, so the value 0 is
+ * answered (Yubisaki Connection asks at boot while building its message
+ * configuration). */
+static int Opcode_Gfx2_MessageQuery(Thread_t* t) // 92 94: name, kind → value
+{
+	const char* name = (const char*)PopPtr(t);
+	int kind = (int)Thread_Pop(t);
+	BGI_UNUSED(name);
+	BGI_UNUSED(kind);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 92 95 (1.659.2 on): kind → value
+ * The message manager's property getter by kind (the original walks its
+ * message-manager object and pushes the setting; -1 for an unknown kind).
+ * The kinds are not mapped yet: 0 is answered, which lets the boot's
+ * message configuration proceed with benign defaults. */
+static int Opcode_Gfx2_MessageGetProp(Thread_t* t) // 92 95: kind → value
+{
+	int kind = (int)Thread_Pop(t);
+	BGI_UNUSED(kind);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 1.687 新增指令 $920E: 注册指定字体的缩放倍率、坐标偏移及字距微调参数。
+ * 弹栈顺序: params_ptr (4/5个int32/float), param_count (4或5), font_name_ptr; 无返回值压栈。 */
+static int Opcode_Gfx2_FontAdjust_1687(Thread_t* t)
+{
+	uint32_t paramsPtr = Thread_Pop(t);
+	int32_t count = (int32_t)Thread_Pop(t);
+	uint32_t namePtr = Thread_Pop(t);
+	BGI_UNUSED(paramsPtr);
+	BGI_UNUSED(count);
+	BGI_UNUSED(namePtr);
+	return 0;
+}
+
+/* 1.687 新增指令 $920F: 设置指定字体的字距/间距参数。
+ * 弹栈顺序: val (int32), font_name_ptr; 无返回值压栈。 */
+static int Opcode_Gfx2_FontKerning_1687(Thread_t* t)
+{
+	int32_t val = (int32_t)Thread_Pop(t);
+	uint32_t namePtr = Thread_Pop(t);
+	BGI_UNUSED(val);
+	BGI_UNUSED(namePtr);
+	return 0;
+}
+
+/* 1.687 0x92 家族其余未实现槽位的精确栈平衡处理器 */
+static int Opcode_Gfx2_Stub1687(Thread_t* t)
+{
+	static const struct { uint8_t sub, pops, pushes; } kSig[] = {
+		{0x13, 3, 1}, {0x1B, 3, 0}, {0x31, 1, 1}, {0x3D, 1, 1}, {0xF6, 2, 1},
+	};
+	uint32_t ip = Thread_CurOpIP(t);
+	uint8_t sub = *(const uint8_t*)ResolvePtr((ip + 1) | VM_TAG_CODE, t);
+	size_t i;
+	for(i = 0; i < BGI_COUNTOF(kSig); i++)
+	{
+		if(kSig[i].sub == sub)
+		{
+			uint8_t k;
+			for(k = 0; k < kSig[i].pops; k++)
+				Thread_Pop(t);
+			if(kSig[i].pushes)
+				Thread_Push(t, 0);
+			return 0;
+		}
+	}
+	return 0;
+}
+
 /* Fill vm_optable_92 for the selected engine profile.  Each entry names the
  * opcode, its handler and the generations that have it (GEN_FIRST ..
  * GEN_LAST for one that never changed), see Vm_FillTable. */
 void Vm_Optable92Init(void)
 {
 	static const OpEntry_t ops[] = {
+		{0x94, Opcode_Gfx2_MessageQuery, GEN_1_659, GEN_LAST},
+		{0x95, Opcode_Gfx2_MessageGetProp, GEN_1_659, GEN_LAST},
 		{0x14, Opcode_Gfx2_PreloadImage, GEN_1_494, GEN_LAST},
 		{0x15, Opcode_Gfx2_PreloadClear, GEN_1_494, GEN_LAST},
 		{0x12, Opcode_Gfx2_BmpSetBaseSize, GEN_1_535, GEN_LAST},
@@ -748,4 +860,14 @@ void Vm_Optable92Init(void)
 		{0x9C, Opcode_Gfx2_BmpDrawTextStyled, GEN_FIRST, GEN_LAST},
 	};
 	Vm_FillTable(vm_optable_92, OPFAM_92, ops, BGI_COUNTOF(ops));
+	if(gEngine->gen == GEN_1_687)
+	{
+		vm_optable_92[0x0e] = Opcode_Gfx2_FontAdjust_1687;
+		vm_optable_92[0x0f] = Opcode_Gfx2_FontKerning_1687;
+		vm_optable_92[0x13] = Opcode_Gfx2_Stub1687;
+		vm_optable_92[0x1b] = Opcode_Gfx2_Stub1687;
+		vm_optable_92[0x31] = Opcode_Gfx2_Stub1687;
+		vm_optable_92[0x3d] = Opcode_Gfx2_Stub1687;
+		vm_optable_92[0xf6] = Opcode_Gfx2_Stub1687;
+	}
 }

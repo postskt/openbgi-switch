@@ -142,14 +142,17 @@ void OS_NativeArgs(int* argc, char*** argv);
 size_t OS_SjisToUtf8(const char* sjis, char* out, size_t n);
 // the Unicode scalar of a two-byte Shift-JIS code (the code page 932 table); U+FFFD when unmapped
 uint32_t OS_SjisToCodePoint(uint16_t sjis);
+// the Unicode scalar of a two-byte GBK code (the code page 936 table); U+FFFD when unmapped
+uint32_t OS_GbkToCodePoint(uint16_t gbk);
 // UTF-8 to Shift-JIS ("81 20" of 1.653 on); a character without a code becomes '?'; the length written
 size_t OS_Utf8ToSjis(const char* utf8, char* out, size_t n);
-/* "81 00" of 1.653 on: the script text is UTF-8 (1) rather than Shift-JIS
- * (0).  Text the engine hands this layer - window titles, message boxes,
- * the characters OS_FontRender draws - is then in that encoding; the
- * engine's own messages stay Shift-JIS, so the back ends take each
- * well-formed UTF-8 sequence as it is and convert the rest. */
-void OS_SetTextEncoding(int utf8);
+/* "81 00" of 1.653 on, and the games.json "text" field: the script text is
+ * UTF-8 (TEXT_UTF8) or GBK (TEXT_GBK, the Chinese-patched games) rather
+ * than Shift-JIS (TEXT_SJIS).  Text the engine hands this layer - window
+ * titles, message boxes, the characters OS_FontRender draws - is then in
+ * that encoding; the engine's own messages stay Shift-JIS, so the back
+ * ends take each well-formed UTF-8 sequence as it is and convert the rest. */
+void OS_SetTextEncoding(int encoding);
 int OS_SetCurrentDir(const char* dir); // SetCurrentDirectory; 1 on success
 
 /* The engine refuses to start twice: a named mutex (CreateMutex) guards

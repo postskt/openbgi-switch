@@ -174,8 +174,8 @@ static void FontRaster_Render(FontRaster_t* f, Glyph_t* g, uint8_t* cell, int co
 	memset(f->ss, 0, (size_t)f->ssBytes);
 	OS_FontRender(f->os, str, len, f->ss, f->ssPitch, f->ssW, f->ssH);
 
-	if(code == 0x20 || code == (gTextUtf8 ? 0x3000 : 0x8140))
-	{ // spaces: blank cell, half advance
+	if(code == 0x20 || code == (gTextUtf8 ? 0x3000 : gTextGbk ? 0xa1a1 : 0x8140))
+	{ // spaces: blank cell, half advance (the full-width space of the encoding)
 		memset(cell, 0, (size_t)f->cellBytes);
 		g->left = 0;
 		g->top = 0;

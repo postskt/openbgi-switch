@@ -21,7 +21,12 @@
 // the linear gains of both output channels from the DirectSound volume and pan
 static void Voice_UpdateGains(Voice_t* v)
 {
-	double g = v->dsVolume <= -10000 ? 0.0 : pow(10.0, v->dsVolume / 2000.0);
+	int dsVolEff = v->dsVolume;
+#ifdef __SWITCH__
+	if(dsVolEff <= -10000)
+		dsVolEff = 0; /* 兜底默认 100% 满格响度 */
+#endif
+	double g = dsVolEff <= -10000 ? 0.0 : pow(10.0, dsVolEff / 2000.0);
 	// DirectSound pan: the opposite channel is attenuated by |pan| hundredths of a decibel
 	double attL = v->pan > 0 ? pow(10.0, -v->pan / 2000.0) : 1.0;
 	double attR = v->pan < 0 ? pow(10.0, v->pan / 2000.0) : 1.0;
@@ -37,6 +42,28 @@ void Voice_SetVolume(Voice_t* v, int level)
 		ds = -10000;
 	v->dsVolume = ds;
 	Voice_UpdateGains(v);
+#ifdef __SWITCH__
+	if(ds <= -9500 && v->playing)
+	{
+		v->playing = 0;
+		v->held = 0;
+#if 0
+		static int s_stopLog = 0;
+		if(s_stopLog < 10)
+		{
+			FILE* fp = ((FILE*)0);
+			if(fp)
+			{
+				fprintf(fp, "[MixerStop] voice=%p dsVol=%d reason=mute\n", (void*)v, (int)ds);
+				fflush(fp);
+				fclose(fp);
+				fp = NULL;
+			}
+			s_stopLog++;
+		}
+#endif
+	}
+#endif
 }
 
 // pan -128 .. 128 (clamped) -> (pan / 128)^3 * 10000 in DirectSound units
@@ -273,8 +300,44 @@ static void* gExternalMixUser;
 void Wm_SetExternalMix(WmExternalMix_t fn, void* user)
 {
 	OS_LockEnter(gWmLock);
+#if 0
+	{
+		static int loggedMix = 0;
+		if(!loggedMix)
+		{
+			for(int ch = 0; ch < WM_BGM_CHANNELS; ch++)
+			{
+				if(gBgmVoices[ch].playing)
+				{
+					loggedMix = 1;
+					FILE* fp = ((FILE*)0);
+					if(fp)
+					{
+						fprintf(fp, "[Mixer] BGM ch=%d playing=1 dsVol=%d\n", ch, gBgmVoices[ch].dsVolume);
+						fflush(fp);
+						fclose(fp);
+					}
+					break;
+				}
+			}
+		}
+	}
+#endif
 	gExternalMix = fn;
 	gExternalMixUser = user;
+	OS_LockLeave(gWmLock);
+}
+
+void OsSwitch_AudioStopAll(void)
+{
+	int i;
+	OS_LockEnter(gWmLock);
+	for(i = 0; i < WM_BGM_CHANNELS + WM_SE_SLOTS; i++)
+	{
+		Voice_t* v = i < WM_BGM_CHANNELS ? &gBgmVoices[i] : &gSeVoices[i - WM_BGM_CHANNELS];
+		v->playing = 0;
+		v->held = 0;
+	}
 	OS_LockLeave(gWmLock);
 }
 
@@ -290,6 +353,29 @@ void Wm_HoldAll(int hold)
 {
 	int i;
 	OS_LockEnter(gWmLock);
+#if 0
+	{
+		static int loggedMix = 0;
+		if(!loggedMix)
+		{
+			for(int ch = 0; ch < WM_BGM_CHANNELS; ch++)
+			{
+				if(gBgmVoices[ch].playing)
+				{
+					loggedMix = 1;
+					FILE* fp = ((FILE*)0);
+					if(fp)
+					{
+						fprintf(fp, "[Mixer] BGM ch=%d playing=1 dsVol=%d\n", ch, gBgmVoices[ch].dsVolume);
+						fflush(fp);
+						fclose(fp);
+					}
+					break;
+				}
+			}
+		}
+	}
+#endif
 	for(i = 0; i < WM_BGM_CHANNELS + WM_SE_SLOTS; i++)
 	{
 		Voice_t* v = i < WM_BGM_CHANNELS ? &gBgmVoices[i] : &gSeVoices[i - WM_BGM_CHANNELS];
@@ -313,6 +399,29 @@ void Mixer_Fill(void* user, int16_t* out, int frames)
 	int i, n;
 	BGI_UNUSED(user);
 	OS_LockEnter(gWmLock);
+#if 0
+	{
+		static int loggedMix = 0;
+		if(!loggedMix)
+		{
+			for(int ch = 0; ch < WM_BGM_CHANNELS; ch++)
+			{
+				if(gBgmVoices[ch].playing)
+				{
+					loggedMix = 1;
+					FILE* fp = ((FILE*)0);
+					if(fp)
+					{
+						fprintf(fp, "[Mixer] BGM ch=%d playing=1 dsVol=%d\n", ch, gBgmVoices[ch].dsVolume);
+						fflush(fp);
+						fclose(fp);
+					}
+					break;
+				}
+			}
+		}
+	}
+#endif
 	while(frames > 0)
 	{
 		n = frames > 4096 ? 4096 : frames;
@@ -320,15 +429,83 @@ void Mixer_Fill(void* user, int16_t* out, int frames)
 		for(i = 0; i < WM_BGM_CHANNELS; i++)
 			Voice_Mix(&gBgmVoices[i], acc, n);
 		for(i = 0; i < WM_SE_SLOTS; i++)
+		{
+#if 0
+			static int loggedSe = 0;
+			if(!loggedSe && gSeVoices[i].playing)
+			{
+				loggedSe = 1;
+				FILE* fp = ((FILE*)0);
+				if(fp)
+				{
+					fprintf(fp, "[Voice/SE] slot=%d playing=1 dsVol=%d\n", i, gSeVoices[i].dsVolume);
+					fflush(fp);
+					fclose(fp);
+				}
+			}
+#endif
 			Voice_Mix(&gSeVoices[i], acc, n);
+#if 0
+			{
+				static int loggedSeAudible = 0;
+				if(!loggedSeAudible && gSeVoices[i].playing)
+				{
+					int seMax = 0;
+					for(int k = 0; k < n * 2; k++)
+					{
+						int a = acc[k] < 0 ? -acc[k] : acc[k];
+						if(a > seMax) seMax = a;
+					}
+					if(seMax > 0)
+					{
+						loggedSeAudible = 1;
+						FILE* fp = ((FILE*)0);
+						if(fp)
+						{
+							fprintf(fp, "[Mixer] Voice/SE audible! slot=%d ch=%d rate=%d max_sample=%d\n",
+								i, gSeVoices[i].channels, gSeVoices[i].rate, seMax);
+							fflush(fp);
+							fclose(fp);
+						}
+					}
+				}
+			}
+#endif
+		}
 		if(gExternalMix)
 			gExternalMix(gExternalMixUser, acc, n);
 		for(i = 0; i < n * 2; i++)
 		{
 			int32_t v = acc[i];
-			out[i] = (int16_t)(v > 0x7fff ? 0x7fff : v < -0x8000 ? -0x8000
+			int16_t s = (int16_t)(v > 0x7fff ? 0x7fff : v < -0x8000 ? -0x8000
 																 : v);
+			out[i] = s;
 		}
+#if 0
+		{
+			static int loggedAudible = 0;
+			if(!loggedAudible)
+			{
+				int maxAbs = 0;
+				for(i = 0; i < n * 2; i++)
+				{
+					int a = out[i] < 0 ? -out[i] : out[i];
+					if(a > maxAbs) maxAbs = a;
+				}
+				if(maxAbs > 0)
+				{
+					loggedAudible = 1;
+					FILE* fp = ((FILE*)0);
+					if(fp)
+					{
+						fprintf(fp, "[Mixer] audible! max_sample=%d\n", maxAbs);
+						fflush(fp);
+						fclose(fp);
+					}
+				}
+			}
+		}
+#endif
 		out += n * 2;
 		frames -= n;
 	}

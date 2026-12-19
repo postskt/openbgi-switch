@@ -282,7 +282,14 @@ int BmpOp_ColourMode(int dst, int src, int mode, uint32_t colour, int level)
 		case 2: Blit_FilterKind2(&d, &s, colour, level); break;
 		case 3: Blit_TintKeepAlpha(&d, &s, colour, level); break;
 		case 4: Blit_AddColour(&d, &s, colour, level); break;
-		default: return 6;
+		case 5: Blit_SubColour(&d, &s, colour, level); break;
+		default:
+#ifdef __SWITCH__
+			Blit_Copy(&d, &s);
+			break;
+#else
+			return 6;
+#endif
 	}
 	return 0;
 }
@@ -536,8 +543,8 @@ int BmpOp_CopyRect(int dst, int dx, int dy, int src, int sx, int sy, int w, int 
 		return 1;
 	if(!BmpMgr_GetInfo(gBmpMgr, &s, src))
 		return 2;
-	if((uint32_t)w == 0 || (uint32_t)h == 0)
-		return 3;
+	if(w <= 0 || h <= 0)
+		return 0;
 	r.l = sx;
 	r.t = sy;
 	r.r = sx + w - 1;
@@ -559,8 +566,22 @@ int BmpOp_CloneRect(int dst, int src, int x, int y, int w, int h)
 	Bmp_t d, s;
 	if(!BmpMgr_GetInfo(gBmpMgr, &s, src))
 		return 2;
-	if((uint32_t)w == 0 || (uint32_t)h == 0)
+	if(w <= 0 || h <= 0
+#ifdef __SWITCH__
+		|| w > 16384 || h > 16384 || (uint64_t)w * (uint64_t)h * 4 > 0x8000000ull
+#endif
+	)
+	{
+#ifdef __SWITCH__
+		if(BmpMgr_Create(gBmpMgr, dst, 1, 1, s.mode))
+		{
+			BmpMgr_GetInfo(gBmpMgr, &d, dst);
+			if(d.pixels)
+				memset(d.pixels, 0, (size_t)d.pitch);
+		}
+#endif
 		return 3;
+	}
 	if(!BmpMgr_Create(gBmpMgr, dst, w, h, s.mode))
 		return 1;
 	BmpMgr_GetInfo(gBmpMgr, &d, dst);

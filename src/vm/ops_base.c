@@ -87,10 +87,8 @@ static int Opcode_PushCodeOff(Thread_t* t) // 06: → addr
  * opcode selects it: 0 a signed byte, 1 a signed 16-bit word, 2 a 32-bit
  * dword.  Any other size byte reads an uninitialised stack slot in the
  * original; here 0 is pushed. */
-static int Opcode_Load(Thread_t* t) // 08: ptr → v
+static uint32_t LoadSized(const uint8_t* p, uint32_t sz)
 {
-	uint8_t* p = (uint8_t*)PopPtr(t);
-	uint8_t sz = RdU8(t);
 	uint32_t v;
 	switch(sz)
 	{
@@ -105,7 +103,14 @@ static int Opcode_Load(Thread_t* t) // 08: ptr → v
 		case 2: memcpy(&v, p, 4); break;
 		default: v = 0; break;
 	}
-	Thread_Push(t, v);
+	return v;
+}
+
+static int Opcode_Load(Thread_t* t) // 08: ptr → v
+{
+	uint8_t* p = (uint8_t*)PopPtr(t);
+	uint8_t sz = RdU8(t);
+	Thread_Push(t, LoadSized(p, sz));
 	return 0;
 }
 
@@ -221,12 +226,24 @@ static int Opcode_Jmp(Thread_t* t) // 14: addr →
  * the jump is taken when the condition holds, and a target beyond the code
  * area is then a script error.  A condition above 5 tests an uninitialised
  * local in the original; here it is never taken. */
-static int Opcode_Jcc(Thread_t* t) // 15: v, addr →
+static int Opcode_Jcc(Thread_t* t) // 15: v, addr →  (1.667+: v → when cc & 8)
 {
-	uint32_t a = Thread_Pop(t);
-	int32_t v = (int32_t)Thread_Pop(t);
 	uint8_t cc = RdU8(t);
+	uint32_t a;
+	int32_t v;
 	int take;
+	if(gEngine->gen >= GEN_1_667 && (cc & 8))
+	{
+		int32_t rel = (int16_t)RdU16(t);
+		a = (uint32_t)((int32_t)Thread_CurOpIP(t) + rel);
+		v = (int32_t)Thread_Pop(t);
+		cc &= 7;
+	}
+	else
+	{
+		a = Thread_Pop(t);
+		v = (int32_t)Thread_Pop(t);
+	}
 	switch(cc)
 	{
 		case 0: take = v != 0; break;
@@ -255,10 +272,20 @@ static int Opcode_Jcc(Thread_t* t) // 15: v, addr →
  * run past the data area is a script error */
 static int Opcode_Call(Thread_t* t) // 16: addr →
 {
+	uint32_t a = Thread_Pop(t);
+	if(a == 0 || a == 0xffffffffu)
+		return 0;
 	if(Thread_GetFP(t) + 4 >= t->dataSize)
 		ScriptError(MSG_STACK_FULL, t);
 	FramePush(t, Thread_CurOpIP(t) + 1);
-	return Opcode_Jmp(t);
+	if(a >= t->codeSize)
+	{
+		char msg[0x100];
+		sprintf(msg, MSG_IP_OUT_OF_RANGE, (unsigned)a);
+		ScriptError(msg, t);
+	}
+	Thread_SetIP(t, a);
+	return 0;
 }
 
 /* return to the address on the frame stack; at the outermost frame (the
@@ -409,6 +436,8 @@ static void Int64Op(Thread_t* t, int op)
 	uint32_t* b = (uint32_t*)PopPtr(t);
 	uint32_t* a = (uint32_t*)PopPtr(t);
 	uint32_t* d = (uint32_t*)PopPtr(t);
+	if(!a || !b || !d)
+		return;
 	int64_t va = (int64_t)(((uint64_t)a[1] << 32) | a[0]);
 	int64_t vb = (int64_t)(((uint64_t)b[1] << 32) | b[0]);
 	int64_t r;
@@ -494,6 +523,26 @@ static int Opcode_Memcmp(Thread_t* t) // 63: a, b, n → eq
 	return 0;
 }
 
+/* 64: fill an array with one element.  `dst` and `src` are addresses,
+ * `size` the element size in bytes and `count` the number of elements;
+ * each of the `count` elements at `dst` receives a copy of the element at
+ * `src`.  The sound settings of 1.659 ("cnfgwndsnd._bp") use it to
+ * initialise its 13-slot index table with -1. */
+static int Opcode_ArrayFill(Thread_t* t) // 64: dst, size, count, src →
+{
+	void* src = PopPtr(t);
+	uint32_t count = Thread_Pop(t);
+	uint32_t size = Thread_Pop(t);
+	void* dst = PopPtr(t);
+	uint8_t* d = (uint8_t*)dst;
+	uint32_t i;
+	if(size == 0 || size > 0x1000)
+		return 0;
+	for(i = 0; i < count; i++, d += size)
+		memcpy(d, src, size);
+	return 0;
+}
+
 /* 1.529 on: the byte offset of the first occurrence of `pat` in `s`, or -1
  * when there is none.  A plain byte search (the CRT strstr), unlike the
  * Shift-JIS-aware search of "67". */
@@ -520,7 +569,8 @@ static int Opcode_Strreplace(Thread_t* t) // 67: dst, src, old, new → count
 
 static int Opcode_Strlen(Thread_t* t) // 68: s → len
 {
-	Thread_Push(t, (uint32_t)strlen((char*)PopPtr(t)));
+	char* s = (char*)PopPtr(t);
+	Thread_Push(t, s ? (uint32_t)strlen(s) : 0u);
 	return 0;
 }
 
@@ -528,7 +578,7 @@ static int Opcode_Streq(Thread_t* t) // 69: a, b → eq
 {
 	char* b = (char*)PopPtr(t);
 	char* a = (char*)PopPtr(t);
-	Thread_Push(t, strcmp(a, b) == 0);
+	Thread_Push(t, strcmp(a ? a : "", b ? b : "") == 0);
 	return 0;
 }
 
@@ -563,8 +613,38 @@ static int Opcode_Strcpy(Thread_t* t) // 6A: dst, src →
 {
 	char* src = (char*)PopPtr(t);
 	char* dst = (char*)PopPtr(t);
+	if(!dst)
+		return 0;
+	if(!src)
+	{
+		*dst = '\0';
+		return 0;
+	}
 	if(dst != src)
-		memmove(dst, src, strlen(src) + 1);
+	{
+		size_t len = strlen(src);
+		/* 修复 UTF-8 汉化字符串溢出覆盖 0xf428c 导致菜单/功能键锁死：
+		 * scrslct._bp:sub_01ed 在全局内存 0xf41ec 维护 4 个 40 字节选项缓存槽
+		 * (0xf41ec..0xf428b)，每个槽 +8 处仅预留 32 字节字符串缓冲，紧邻 0xf428c。
+		 * UTF-8 汉字占 3 字节，超过 31 字节会直接写穿 0xf428c。 */
+		if(gGlobalMem && gGlobalMemSize >= 0xf4290u &&
+		   (uint8_t*)dst >= gGlobalMem + 0xf41ecu &&
+		   (uint8_t*)dst < gGlobalMem + 0xf428cu)
+		{
+			size_t rel = (size_t)((uint8_t*)dst - (gGlobalMem + 0xf41ecu));
+			if((rel % 40u) == 8u && len > 31u)
+			{
+				len = 31u;
+				/* 避免在 UTF-8 多字节序列中间截断 */
+				while(len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u)
+					len--;
+				memmove(dst, src, len);
+				dst[len] = '\0';
+				return 0;
+			}
+		}
+		memmove(dst, src, len + 1);
+	}
 	return 0;
 }
 
@@ -625,7 +705,7 @@ static int Opcode_Strquote(Thread_t* t) // 6E: dst, src, ch →
 	char* dst = (char*)PopPtr(t);
 	char q[8];
 	size_t lq = 1;
-	if(gTextUtf8)
+	if(gTextUtf8 || gTextGbk)
 		lq = (size_t)TextPutChar(q, ch); // the quote character as the bytes of the current encoding
 	else
 		q[0] = (char)ch;
@@ -648,6 +728,12 @@ static int Opcode_Strquote(Thread_t* t) // 6E: dst, src, ch →
  */
 static void VmSprintf(Thread_t* t, char* dstOut, const char* fmt)
 {
+	if(!fmt)
+	{
+		if(dstOut)
+			*dstOut = 0;
+		return;
+	}
 	const char* p = fmt;
 	int count = 0;
 	char spec[32];
@@ -730,7 +816,8 @@ static void VmSprintf(Thread_t* t, char* dstOut, const char* fmt)
 			p = q + 1;
 		}
 	}
-	memcpy(dstOut, out, (size_t)(dst - out) + 1);
+	if(dstOut)
+		memcpy(dstOut, out, (size_t)(dst - out) + 1);
 }
 
 /* format into dst (VmSprintf); the arguments of the conversions follow fmt
@@ -774,6 +861,25 @@ static int Opcode_Lalloc(Thread_t* t) // 70: size → p
 /* free a local-heap block.  A pointer outside the thread's heap, or one that
  * does not start an allocated block, is a script error; so `ok` is 1
  * whenever the instruction completes. */
+static void LogLfreeErrorNoHeap(Thread_t* t, uint32_t p)
+{
+	extern void OsSwitch_BootLog(const char* msg);
+	uint32_t opIP = Thread_CurOpIP(t);
+	ModuleNode_t* m = t->modules;
+	const char* modName = "(none)";
+	uint32_t modOff = opIP;
+	char buf[192];
+	while(m && m->base > opIP)
+		m = m->next;
+	if(m)
+	{
+		modName = m->name ? m->name : "(null)";
+		modOff = opIP - m->base;
+	}
+	snprintf(buf, sizeof(buf), "[LfreeErr] mod=%s ip=0x%X p=0x%X", modName, (unsigned)modOff, (unsigned)p);
+	OsSwitch_BootLog(buf);
+}
+
 static int Opcode_Lfree(Thread_t* t) // 71: p → ok
 {
 	uint32_t p = Thread_Pop(t);
@@ -781,12 +887,16 @@ static int Opcode_Lfree(Thread_t* t) // 71: p → ok
 	if((p & VM_TAG_MASK) != VM_TAG_HEAP)
 	{
 		char msg[0x100];
+		LogLfreeErrorNoHeap(t, p);
 		sprintf(msg, MSG_NOT_LOCAL_PTR, (unsigned)p);
 		ScriptError(msg, t);
 	}
 	ok = Thread_HeapFree(t, p & VM_OFFSET_MASK);
 	if(!ok)
+	{
+		LogLfreeErrorNoHeap(t, p);
 		ScriptError(MSG_LFREE_FAILED, t);
+	}
 	Thread_Push(t, (uint32_t)ok);
 	return 0;
 }
@@ -1008,7 +1118,18 @@ static int Opcode_ConfirmBox(Thread_t* t) // 78: text, flag → yes
 	uint32_t flag = Thread_Pop(t);
 	char* text = (char*)PopPtr(t);
 	uint32_t style = (flag ? 0 : OS_MB_DEFBUTTON2) | OS_MB_YESNO | OS_MB_ICONQUESTION | OS_MB_SYSTEMMODAL;
-	Thread_Push(t, MsgBoxScript(text, MSG_CONFIRM, style) == OS_IDYES);
+	int res = (MsgBoxScript(text, MSG_CONFIRM, style) == OS_IDYES) ? 1 : 0;
+	static int s_op78Logs = 0;
+	if(s_op78Logs < 15)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[192];
+		snprintf(lbuf, sizeof(lbuf), "[Op78] s=%s flag=%d -> %d",
+			text ? text : "(null)", (int)flag, res);
+		OsSwitch_BootLog(lbuf);
+		s_op78Logs++;
+	}
+	Thread_Push(t, (uint32_t)res);
 	return 0;
 }
 
@@ -1113,7 +1234,7 @@ void Vm_FillTable(VmHandler_t* table, OpFamily_t fam, const OpEntry_t* list, siz
 {
 	int op;
 	size_t i;
-	EngineGen_t gen = gEngine->gen;
+	EngineGen_t gen = (gEngine->gen == GEN_1_687) ? GEN_1_670 : gEngine->gen;
 	for(op = 0; op < 256; op++)
 	{
 		int defined = OpSet_Has(fam, op, gen);
@@ -1185,6 +1306,107 @@ void Vm_ListMissing(FILE* out)
 }
 
 // fill every handler table for the selected engine profile; once, before the first instruction
+/* 7F 88 / 7F 89 / 7F 8A: 1.686.4+ 文件枚举 (FindFirst / FindClose / FindNext) */
+typedef struct {
+	int used;
+	OsFind_t* find;
+	OsFindData_t first;
+	int hasFirst;
+} FindSlot7F_t;
+
+static FindSlot7F_t g_findSlots7F[256];
+
+static int Opcode_7F88_FindFirst(Thread_t* t)
+{
+	uint32_t pathTag = Thread_Pop(t);
+	uint32_t outPtrTag = Thread_Pop(t);
+	const char* path = (const char*)ResolvePtr(pathTag, t);
+	uint32_t* outHandle = (uint32_t*)ResolvePtr(outPtrTag, t);
+	if(!path || !outHandle)
+	{
+		Thread_Push(t, (uint32_t)-1);
+		return 0;
+	}
+	int slot = -1;
+	for(int i = 0; i < 256; i++)
+	{
+		if(!g_findSlots7F[i].used) { slot = i; break; }
+	}
+	if(slot < 0)
+	{
+		*outHandle = 0;
+		Thread_Push(t, 4);
+		return 0;
+	}
+	OsFindData_t ent;
+	memset(&ent, 0, sizeof(ent));
+	OsFind_t* f = OS_FindFirst(path, &ent);
+	if(!f)
+	{
+		*outHandle = 0;
+		Thread_Push(t, 4);
+		return 0;
+	}
+	g_findSlots7F[slot].used = 1;
+	g_findSlots7F[slot].find = f;
+	g_findSlots7F[slot].first = ent;
+	g_findSlots7F[slot].hasFirst = 1;
+	*outHandle = (uint32_t)(slot | 0x1000);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_7F89_FindClose(Thread_t* t)
+{
+	uint32_t handle = Thread_Pop(t);
+	int slot = (int)(handle & 0xFF);
+	if((handle & ~0xFFu) != 0x1000u || !g_findSlots7F[slot].used)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	if(g_findSlots7F[slot].find)
+		OS_FindClose(g_findSlots7F[slot].find);
+	memset(&g_findSlots7F[slot], 0, sizeof(g_findSlots7F[slot]));
+	Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_7F8A_FindNext(Thread_t* t)
+{
+	uint32_t outNameTag = Thread_Pop(t);
+	uint32_t bufSize = Thread_Pop(t);
+	uint32_t handle = Thread_Pop(t);
+	char* outName = (char*)ResolvePtr(outNameTag, t);
+	int slot = (int)(handle & 0xFF);
+	if((handle & ~0xFFu) != 0x1000u || !g_findSlots7F[slot].used || !outName || bufSize == 0)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	OsFindData_t ent;
+	if(g_findSlots7F[slot].hasFirst)
+	{
+		ent = g_findSlots7F[slot].first;
+		g_findSlots7F[slot].hasFirst = 0;
+	}
+	else
+	{
+		memset(&ent, 0, sizeof(ent));
+		if(!OS_FindNext(g_findSlots7F[slot].find, &ent))
+		{
+			Thread_Push(t, 2);
+			return 0;
+		}
+	}
+	size_t n = strlen(ent.name);
+	if(n >= bufSize) n = bufSize - 1;
+	memcpy(outName, ent.name, n);
+	outName[n] = '\0';
+	Thread_Push(t, 0);
+	return 0;
+}
+
 void Vm_TablesInit(void)
 {
 	Vm_OptableMainInit();
@@ -1195,8 +1417,13 @@ void Vm_TablesInit(void)
 	Vm_OptableA0Init();
 	Vm_OptableB0Init();
 	Vm_OptableC0Init();
-	// the families of the later builds (docs/versions.md): no handlers yet
+	// the families of the later builds (docs/versions.md)
 	Vm_FillTable(vm_optable_7F, OPFAM_7F, NULL, 0);
+	if(gEngine->gen == GEN_1_687) {
+	vm_optable_7F[0x88] = Opcode_7F88_FindFirst;
+	vm_optable_7F[0x89] = Opcode_7F89_FindClose;
+	vm_optable_7F[0x8A] = Opcode_7F8A_FindNext;
+	}
 	Vm_Optable81Init();
 	Vm_FillTable(vm_optable_D0, OPFAM_D0, NULL, 0);
 	Vm_FillTable(vm_optable_E0, OPFAM_E0, NULL, 0);
@@ -1213,16 +1440,159 @@ VmHandler_t vm_optable_EF[256]; // "EF xx": the OpenBGI extensions, a byte no or
 /* read the second opcode byte and dispatch through the family table; a
  * sub-opcode without a handler raises the family's "undefined instruction"
  * script error (`errFmt` takes the byte) */
+static uint32_t g_subOpMs[1024];
+static uint32_t g_subOpCnt[1024];
+
+void SubOpProf_Reset(void)
+{
+	memset(g_subOpMs, 0, sizeof(g_subOpMs));
+	memset(g_subOpCnt, 0, sizeof(g_subOpCnt));
+}
+
+void SubOpProf_Top(uint32_t* outOp, uint32_t* outMs, uint32_t* outCnt)
+{
+	uint32_t bestMs = 0;
+	int bestIdx = -1;
+	for(int i = 0; i < 1024; i++)
+	{
+		if(g_subOpMs[i] > bestMs)
+		{
+			bestMs = g_subOpMs[i];
+			bestIdx = i;
+		}
+	}
+	if(bestIdx < 0)
+	{
+		*outOp = 0; *outMs = 0; *outCnt = 0;
+		return;
+	}
+	int grp = bestIdx >> 8;
+	uint32_t base = (grp == 0 ? 0x8000u : (grp == 1 ? 0x9000u : (grp == 2 ? 0x9100u : 0xA000u)));
+	*outOp = base | (uint32_t)(bestIdx & 0xFF);
+	*outMs = g_subOpMs[bestIdx];
+	*outCnt = g_subOpCnt[bestIdx];
+}
+
+int g_traceAfterClick = 0;
+
 static int Dispatch(Thread_t* t, VmHandler_t* table, const char* errFmt)
 {
 	uint8_t sub = RdU8(t);
+	{
+		extern int g_traceAfterTitle;
+		extern int g_traceAfterClick;
+		static const uint8_t* s_firstCode = NULL;
+		static const uint8_t* s_prevCode = NULL;
+		static uint32_t s_prevIp = 0xffffffffu;
+		static uint8_t s_prevFam = 0, s_prevSub = 0;
+		static int s_iplCount = 0;
+		static int s_mainCount = 0;
+		static int s_afterCount = 0;
+		static int s_clickCount = 0;
+		uint32_t curIp = Thread_CurOpIP(t);
+		uint8_t fam = *(const uint8_t*)ResolvePtr(curIp | VM_TAG_CODE, t);
+		if(!s_firstCode)
+			s_firstCode = t->code;
+		int isIpl = (t->code == s_firstCode);
+		int isPoll = (fam == 0x80 && (sub == 0x04 || sub == 0x17 || sub == 0x5F || sub == 0xA0));
+		int isDup = (t->code == s_prevCode && curIp == s_prevIp && fam == s_prevFam && sub == s_prevSub);
+		if(!isDup && !isPoll && ((isIpl && s_iplCount < 4) || (!isIpl && s_mainCount < 6) || (g_traceAfterTitle && s_afterCount < 8) || (g_traceAfterClick && s_clickCount < 25)))
+		{
+			extern void OsSwitch_BootLog(const char* msg);
+			char lbuf[96];
+			snprintf(lbuf, sizeof(lbuf), "[vm] code=%p IP=0x%04X fam=0x%02X sub=0x%02X", (const void*)t->code, curIp, fam, sub);
+			OsSwitch_BootLog(lbuf);
+			if(g_traceAfterClick && s_clickCount < 25) s_clickCount++;
+			else if(g_traceAfterTitle) s_afterCount++;
+			else if(isIpl) s_iplCount++;
+			else s_mainCount++;
+			s_prevCode = t->code;
+			s_prevIp = curIp;
+			s_prevFam = fam;
+			s_prevSub = sub;
+		}
+		{
+			extern int g_traceAfterTitle;
+			static int s_bsTraceCount = 0;
+			if(g_traceAfterTitle && s_bsTraceCount < 60 && fam >= 0x80 && !isPoll)
+			{
+				ModuleNode_t* m = t->modules;
+				while(m && m->base > curIp)
+					m = m->next;
+				if(m && m->name && (
+					strstr(m->name, "scrgrp6._bp") ||
+					strstr(m->name, "scrgrp7._bp") ||
+					(strstr(m->name, "scrgrp5._bp") && (unsigned)(curIp - m->base) >= 0x2800 && (unsigned)(curIp - m->base) <= 0x3100)))
+				{
+					extern void OsSwitch_BootLog(const char* msg);
+					char lbuf[128];
+					snprintf(lbuf, sizeof(lbuf), "[BSRun] mod=%s ip=0x%X op=0x%04X",
+						m->name, (unsigned)(curIp - m->base), (unsigned)(((uint32_t)fam << 8) | sub));
+					OsSwitch_BootLog(lbuf);
+					s_bsTraceCount++;
+				}
+			}
+		}
+	}
 	if(!table[sub])
 	{
 		char msg[0x100];
 		sprintf(msg, errFmt, sub);
 		ScriptError(msg, t);
 	}
-	return table[sub](t);
+	uint32_t op_t0 = OS_TicksMs();
+	uint32_t op16 = (table == vm_optable_80 ? 0x8000u : (table == vm_optable_90 ? 0x9000u : (table == vm_optable_91 ? 0x9100u : 0xA000u))) | (uint32_t)sub;
+	{
+		extern uint32_t g_lastSubOp;
+		g_lastSubOp = op16;
+	}
+	int ret = table[sub](t);
+	{
+		int grp = (table == vm_optable_80 ? 0 : (table == vm_optable_90 ? 1 : (table == vm_optable_91 ? 2 : 3)));
+		int idx = (grp << 8) | (int)sub;
+		g_subOpMs[idx] += OS_TicksMs() - op_t0;
+		g_subOpCnt[idx]++;
+	}
+#if 0
+	{
+		uint32_t op_dt = OS_TicksMs() - op_t0;
+		if(op_dt > 30)
+		{
+			extern uint32_t g_vmFrameId;
+			uint32_t op = (table == vm_optable_80 ? 0x8000u : (table == vm_optable_90 ? 0x9000u : 0xA000u)) | (uint32_t)sub;
+			FILE* fp = ((FILE*)0);
+			if(fp)
+			{
+				fprintf(fp, "[Op80] sub=0x%04x ms=%u frame=%u\n", (unsigned)op, (unsigned)op_dt, (unsigned)g_vmFrameId);
+				fflush(fp);
+				fclose(fp);
+			}
+		}
+	}
+#endif
+#if 0
+	if(table == vm_optable_80 || table == vm_optable_90)
+	{
+		static int s_trace169 = 0;
+		if(s_trace169 < 150)
+		{
+			if(s_trace169 >= 25)
+			{
+				uint32_t op = (table == vm_optable_80 ? 0x8000u : 0x9000u) | (uint32_t)sub;
+				FILE* fp = ((FILE*)0);
+				if(fp)
+				{
+					fprintf(fp, "[Trace169] step=%d op=0x%04x ret=0x%x\n", s_trace169, (unsigned)op, (unsigned)ret);
+					fflush(fp);
+					fclose(fp);
+					fp = NULL;
+				}
+			}
+			s_trace169++;
+		}
+	}
+#endif
+	return ret;
 }
 
 // the dispatchers of the two-byte families; each reads the sub-opcode and runs its handler
@@ -1297,12 +1667,1162 @@ VmHandler_t vm_optable_main[256]; // the base instructions and the family dispat
 /* register the base instructions and the family dispatchers.  A variant for
  * later generations follows the general entry of its opcode ("6C"); the
  * dispatchers of the families that later builds added come last. */
+// ---- 1.667+ compact opcodes ------------------------------------------------
+
+static int64_t RdSleb64(Thread_t* t)
+{
+	uint64_t v = 0;
+	int shift = 0, i;
+	for(i = 0; i < 10; i++)
+	{
+		uint8_t b = RdU8(t);
+		if(shift < 64)
+			v |= (uint64_t)(b & 0x7fu) << shift;
+		shift += 7;
+		if(!(b & 0x80u))
+		{
+			if((b & 0x40u) && shift < 64)
+				v |= (~0ull) << shift;
+			return (int64_t)v;
+		}
+	}
+	return (int64_t)v;
+}
+
+static int32_t RdSleb(Thread_t* t)
+{
+	return (int32_t)RdSleb64(t);
+}
+
+static int32_t RdSlebTag(Thread_t* t, uint32_t* szOut)
+{
+	int64_t v = RdSleb64(t);
+	*szOut = (uint32_t)v & 3u;
+	return (int32_t)(v >> 2);
+}
+
+static uint8_t* LocalPtr(Thread_t* t, uint16_t lv, uint32_t* szOut)
+{
+	*szOut = (uint32_t)(lv >> 14);
+	return (uint8_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(lv & 0x3fffu)) | VM_TAG_DATA, t);
+}
+
+static uint32_t ShiftSigned(uint32_t val, int8_t amt)
+{
+	return amt >= 0 ? (val << (amt & 31)) : (uint32_t)((int32_t)val >> ((-amt) & 31));
+}
+
+static int Opcode_StoreLocal(Thread_t* t) // 0F: v →
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz, v = Thread_Pop(t);
+	uint8_t* p = LocalPtr(t, lv, &sz);
+	StoreSized(p, sz, v);
+	return 0;
+}
+
+static int Opcode_AdjFp(Thread_t* t) // 12: →
+{
+	int32_t d = RdSleb(t);
+	uint32_t fp = (uint32_t)((int32_t)Thread_GetFP(t) + d);
+	if(fp >= t->dataSize)
+	{
+		char msg[0x100];
+		sprintf(msg, MSG_SP_OUT_OF_RANGE, (unsigned)fp);
+		ScriptError(msg, t);
+	}
+	Thread_SetFP(t, fp);
+	return 0;
+}
+
+static int Opcode_LoadAbs(Thread_t* t) // 18: → v
+{
+	uint32_t addr = RdU32(t);
+	uint32_t sz = addr >> 30;
+	uint32_t off = addr & 0x00ffffffu;
+	uint32_t elem = sz == 0 ? 1 : (sz == 1 ? 2 : 4);
+	if(!gGlobalMem || off + elem > gGlobalMemSize)
+		Thread_Push(t, 0);
+	else
+		Thread_Push(t, LoadSized(gGlobalMem + off, sz));
+	return 0;
+}
+
+static int Opcode_PushLocal(Thread_t* t) // 19: → v
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	const uint8_t* p = LocalPtr(t, lv, &sz);
+	Thread_Push(t, LoadSized(p, sz));
+	return 0;
+}
+
+static int Opcode_PushLocalAdd(Thread_t* t) // 1A: → v
+{
+	uint16_t lv = RdU16(t);
+	int32_t off = RdSleb(t);
+	uint32_t sz;
+	const uint8_t* p = LocalPtr(t, lv, &sz);
+	Thread_Push(t, LoadSized(p, sz) + (uint32_t)off);
+	return 0;
+}
+
+static int Opcode_PushLocalIndex(Thread_t* t) // 1B: base → base + local * scale
+{
+	uint16_t lv = RdU16(t);
+	int32_t scale = RdSleb(t);
+	uint32_t sz, base = Thread_Pop(t);
+	const uint8_t* p = LocalPtr(t, lv, &sz);
+	int32_t idx = (int32_t)LoadSized(p, sz);
+	Thread_Push(t, base + (uint32_t)(idx * scale));
+	return 0;
+}
+
+static int Opcode_PushLocalShl(Thread_t* t) // 1C: → local << amt
+{
+	uint16_t lv = RdU16(t);
+	int8_t amt = (int8_t)RdU8(t);
+	uint32_t sz;
+	const uint8_t* p = LocalPtr(t, lv, &sz);
+	Thread_Push(t, ShiftSigned(LoadSized(p, sz), amt));
+	return 0;
+}
+
+static int Opcode_MulLocal(Thread_t* t) // 1D: a → a * local
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	const uint8_t* p = LocalPtr(t, lv, &sz);
+	int32_t a = (int32_t)Thread_Pop(t);
+	int32_t b = (int32_t)LoadSized(p, sz);
+	Thread_Push(t, (uint32_t)(a * b));
+	return 0;
+}
+
+static int Opcode_DivLocal(Thread_t* t) // 1E: a → a / local
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	const uint8_t* p = LocalPtr(t, lv, &sz);
+	int32_t a = (int32_t)Thread_Pop(t);
+	int32_t b = (int32_t)LoadSized(p, sz);
+	Thread_Push(t, b == 0 ? 0xffffffffu : (uint32_t)(a / b));
+	return 0;
+}
+
+static int Opcode_LoadRel(Thread_t* t) // 1F: ptr → *(ptr + (v >> 2)) [sz = v & 3]
+{
+	int32_t v = RdSleb(t);
+	uint32_t sz = (uint32_t)v & 3u;
+	int32_t off = v >> 2;
+	uint32_t ptr = Thread_Pop(t);
+	const uint8_t* p = (const uint8_t*)ResolvePtr(ptr + (uint32_t)off, t);
+	Thread_Push(t, LoadSized(p, sz));
+	return 0;
+}
+
+static int Opcode_AddImm(Thread_t* t) // 2C: a → a + imm
+{
+	int32_t imm = RdSleb(t);
+	Thread_Push(t, Thread_Pop(t) + (uint32_t)imm);
+	return 0;
+}
+
+static int Opcode_MulImm(Thread_t* t) // 2D: a → a * imm
+{
+	int32_t imm = RdSleb(t);
+	int32_t a = (int32_t)Thread_Pop(t);
+	Thread_Push(t, (uint32_t)(a * imm));
+	return 0;
+}
+
+static int Opcode_MulAddImm(Thread_t* t) // 2E: base, idx → base + idx * imm
+{
+	int32_t imm = RdSleb(t);
+	int32_t idx = (int32_t)Thread_Pop(t);
+	uint32_t base = Thread_Pop(t);
+	Thread_Push(t, base + (uint32_t)(idx * imm));
+	return 0;
+}
+
+static int Opcode_DivImm(Thread_t* t) // 2F: a → a / imm
+{
+	int32_t imm = RdSleb(t);
+	int32_t a = (int32_t)Thread_Pop(t);
+	Thread_Push(t, imm == 0 ? 0xffffffffu : (uint32_t)(a / imm));
+	return 0;
+}
+
+static int Opcode_Jcmp(Thread_t* t) // 3B: a, b →
+{
+	uint8_t cc = RdU8(t);
+	int32_t rel = (int16_t)RdU16(t);
+	int32_t b = (int32_t)Thread_Pop(t);
+	int32_t a = (int32_t)Thread_Pop(t);
+	int take;
+	switch(cc & 0x0fu)
+	{
+		case 0: take = a != b; break;
+		case 1: take = a == b; break;
+		case 2: take = a >= b; break;
+		case 3: take = a > b; break;
+		case 4: take = a < b; break;
+		case 5: take = a <= b; break;
+		case 6: take = ((uint32_t)a & (uint32_t)b) == 0; break;
+		case 7: take = ((uint32_t)a | (uint32_t)b) == 0; break;
+		case 8: take = !(a && b); break;
+		case 9: take = !(a || b); break;
+		default: take = 0; break;
+	}
+	if(cc & 0x80u)
+		take = !take;
+	if(take)
+	{
+		uint32_t dst = (uint32_t)((int32_t)Thread_CurOpIP(t) + rel);
+		if(dst >= t->codeSize)
+		{
+			char msg[0x100];
+			sprintf(msg, MSG_IP_OUT_OF_RANGE, (unsigned)dst);
+			ScriptError(msg, t);
+		}
+		Thread_SetIP(t, dst);
+	}
+	return 0;
+}
+
+static int Opcode_ShiftImm(Thread_t* t) // 3C: a → a << amt
+{
+	int8_t amt = (int8_t)RdU8(t);
+	uint32_t a = Thread_Pop(t);
+	Thread_Push(t, ShiftSigned(a, amt));
+	return 0;
+}
+
+static int Opcode_PushMulti(Thread_t* t) // 03 (1.670+): → v[cnt]
+{
+	uint8_t tag = RdU8(t);
+	if(tag & 0x80u)
+	{
+		if(!(tag & 0x7cu))
+		{
+			switch(tag & 3u)
+			{
+				case 0: Thread_Push(t, (uint32_t)(int32_t)(int8_t)RdU8(t)); break;
+				case 1: Thread_Push(t, (uint32_t)(int32_t)(int16_t)RdU16(t)); break;
+				case 2: Thread_Push(t, RdU32(t)); break;
+				case 3:
+				{
+					uint32_t lo = RdU32(t);
+					(void)RdU32(t);
+					Thread_Push(t, lo);
+					break;
+				}
+			}
+		}
+	}
+	else
+	{
+		uint32_t i, cnt = (uint32_t)tag + 1u;
+		for(i = 0; i < cnt; i++)
+			Thread_Push(t, (uint32_t)RdSleb(t));
+	}
+	return 0;
+}
+
+static int Opcode_StoreImm(Thread_t* t) // 0D (1.670+): ptr →
+{
+	uint32_t sz;
+	int32_t val = RdSlebTag(t, &sz);
+	uint8_t* p = (uint8_t*)PopPtr(t);
+	StoreSized(p, sz, (uint32_t)val);
+	return 0;
+}
+
+static int Opcode_StoreLocalImm(Thread_t* t) // 0E (1.670+): →
+{
+	uint16_t off = RdU16(t);
+	uint32_t sz;
+	int32_t val = RdSlebTag(t, &sz);
+	uint8_t* p = (uint8_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)off) | VM_TAG_DATA, t);
+	StoreSized(p, sz, (uint32_t)val);
+	return 0;
+}
+
+static int Opcode_JmpRel16(Thread_t* t) // 13 (1.670+): →
+{
+	int32_t rel = (int16_t)RdU16(t);
+	uint32_t dst = (uint32_t)((int32_t)Thread_CurOpIP(t) + rel);
+	if(dst >= t->codeSize)
+	{
+		char msg[0x100];
+		sprintf(msg, MSG_IP_OUT_OF_RANGE, (unsigned)dst);
+		ScriptError(msg, t);
+	}
+	Thread_SetIP(t, dst);
+	return 0;
+}
+
+static int Opcode_Pop(Thread_t* t) // 73 (1.670+): v →
+{
+	(void)Thread_Pop(t);
+	return 0;
+}
+
+static int Opcode_PushLocalMulti(Thread_t* t) // E3 (1.670+): → local[cnt]
+{
+	uint32_t i, cnt = (uint32_t)RdU8(t) + 1u;
+	for(i = 0; i < cnt; i++)
+	{
+		uint16_t lv = RdU16(t);
+		uint32_t sz;
+		const uint8_t* p = LocalPtr(t, lv, &sz);
+		Thread_Push(t, LoadSized(p, sz));
+	}
+	return 0;
+}
+
+static int Opcode_LoadLocalRel(Thread_t* t) // E4 (1.670+): → *(local + off)
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	int32_t off = RdSlebTag(t, &sz);
+	uint32_t lsz;
+	const uint8_t* lp = LocalPtr(t, lv, &lsz);
+	uint32_t base = LoadSized(lp, lsz);
+	const uint8_t* p = (const uint8_t*)ResolvePtr(base + (uint32_t)off, t);
+	Thread_Push(t, LoadSized(p, sz));
+	return 0;
+}
+
+static int Opcode_LoadLocalIdx(Thread_t* t) // E5 (1.670+): base → *(base + local * scale)
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	int32_t scale = RdSlebTag(t, &sz);
+	uint32_t base = Thread_Pop(t);
+	uint32_t lsz;
+	const uint8_t* lp = LocalPtr(t, lv, &lsz);
+	int32_t idx = (int32_t)LoadSized(lp, lsz);
+	const uint8_t* p = (const uint8_t*)ResolvePtr(base + (uint32_t)(idx * scale), t);
+	Thread_Push(t, LoadSized(p, sz));
+	return 0;
+}
+
+static int Opcode_StoreLocalAdd(Thread_t* t) // E6 (1.670+): dst → (*dst = local + off)
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	int32_t off = RdSlebTag(t, &sz);
+	uint8_t* dst = (uint8_t*)PopPtr(t);
+	uint32_t lsz;
+	const uint8_t* lp = LocalPtr(t, lv, &lsz);
+	uint32_t val = LoadSized(lp, lsz) + (uint32_t)off;
+	StoreSized(dst, sz, val);
+	return 0;
+}
+
+static int Opcode_StoreLocalMulAdd(Thread_t* t) // E7 (1.670+): dst, base → (*dst = base + local * scale)
+{
+	uint16_t lv = RdU16(t);
+	uint32_t sz;
+	int32_t scale = RdSlebTag(t, &sz);
+	uint32_t base = Thread_Pop(t);
+	uint8_t* dst = (uint8_t*)PopPtr(t);
+	uint32_t lsz;
+	const uint8_t* lp = LocalPtr(t, lv, &lsz);
+	int32_t idx = (int32_t)LoadSized(lp, lsz);
+	StoreSized(dst, sz, base + (uint32_t)(idx * scale));
+	return 0;
+}
+
+// BGI 1.687 (TriplePairing) compact local/compound opcodes
+static int Opcode_LoadLocal32_1687(Thread_t* t) // D4: <u16 off> -> push local[off]
+{
+	uint16_t off = RdU16(t);
+	uint32_t ptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	const uint8_t* p = (const uint8_t*)ResolvePtr(ptr, t);
+	Thread_Push(t, LoadSized(p, 2));
+	return 0;
+}
+
+static int Opcode_AddLocal32_1687(Thread_t* t) // D5: <u16 off> <sleb v> -> push local[off] + v
+{
+	uint16_t off = RdU16(t);
+	int32_t v = RdSleb(t);
+	uint32_t ptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	const uint8_t* p = (const uint8_t*)ResolvePtr(ptr, t);
+	int32_t val = (int32_t)LoadSized(p, 2) + v;
+	Thread_Push(t, (uint32_t)val);
+	return 0;
+}
+
+static int EvalCmp_1687(uint8_t op, int32_t lhs, int32_t rhs)
+{
+	switch(op & 0x0f)
+	{
+	case 0: return (lhs == rhs);
+	case 1: return (lhs != rhs);
+	case 2: return (lhs < rhs);
+	case 3: return (lhs <= rhs);
+	case 4: return (lhs >= rhs);
+	case 5: return (lhs > rhs);
+	case 6: return (int)(lhs & rhs);
+	case 7: return (int)(lhs | rhs);
+	case 8: return (lhs != 0 && rhs != 0);
+	case 9: return (lhs != 0 || rhs != 0);
+	default: return 0;
+	}
+}
+
+static int Opcode_LocalCmp_1687(Thread_t* t) // DA: <u8 mode> <u16 off> <sleb rhs> -> push cmp(local[off], rhs)
+{
+	uint8_t mode = RdU8(t);
+	uint16_t off = RdU16(t);
+	int32_t rhs = RdSleb(t);
+	uint32_t ptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	int32_t lhs = (int32_t)LoadSized((const uint8_t*)ResolvePtr(ptr, t), 2);
+	Thread_Push(t, (uint32_t)EvalCmp_1687(mode, lhs, rhs));
+	return 0;
+}
+
+static int Opcode_LocalCmpJmp_1687(Thread_t* t) // DC: <u8 mode> <i16 rel_jmp> <u16 off> <sleb rhs>
+{
+	uint8_t mode = RdU8(t);
+	int16_t rel_jmp = (int16_t)RdU16(t);
+	uint16_t off = RdU16(t);
+	int32_t rhs = RdSleb(t);
+	uint32_t ptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	int32_t lhs = (int32_t)LoadSized((const uint8_t*)ResolvePtr(ptr, t), 2);
+	int cond = EvalCmp_1687(mode, lhs, rhs);
+	if((mode & 0x80) == 0)
+		cond = !cond;
+	if(cond)
+		Thread_SetIP(t, (uint32_t)((int32_t)Thread_CurOpIP(t) + rel_jmp));
+	return 0;
+}
+
+static int Opcode_StoreLocalAddU32_1687(Thread_t* t) // F0: <u32 dst_ptr> <u16 spec> <sleb v>
+{
+	uint32_t dstPtr = RdU32(t);
+	uint16_t spec = RdU16(t);
+	int32_t v = RdSleb(t);
+	uint32_t lptr = (Thread_GetFP(t) - (spec & 0x3fff)) | VM_TAG_DATA;
+	int32_t lval = (int32_t)LoadSized((const uint8_t*)ResolvePtr(lptr, t), 2);
+	int32_t res = lval + v;
+	uint8_t* dp = (uint8_t*)ResolvePtr(dstPtr, t);
+	uint32_t sz = (uint32_t)(spec >> 14);
+	if(sz == 2) *(uint32_t*)dp = (uint32_t)res;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)res;
+	else *dp = (uint8_t)res;
+	return 0;
+}
+
+
+static int Opcode_LocalScaleAdd_1687(Thread_t* t) // F8: <i32 imm> <u16 off> <i16 scale>
+{
+	int32_t imm = (int32_t)RdU32(t);
+	uint16_t off = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	uint32_t lptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	int32_t lval = (int32_t)LoadSized((const uint8_t*)ResolvePtr(lptr, t), 2);
+	Thread_Push(t, (uint32_t)(lval * (int32_t)scale + imm));
+	return 0;
+}
+
+static int32_t EvalArith_1687(uint8_t op, int32_t lhs, int32_t rhs)
+{
+	switch(op & 0x1f)
+	{
+	case 0: return (int32_t)((uint32_t)lhs + (uint32_t)rhs);
+	case 1: return (int32_t)((uint32_t)lhs - (uint32_t)rhs);
+	case 2: return (int32_t)((uint32_t)lhs * (uint32_t)rhs);
+	case 3: return rhs == 0 ? 0 : (lhs / rhs);
+	case 4: return rhs == 0 ? 0 : (lhs % rhs);
+	case 5: return lhs & rhs;
+	case 6: return lhs | rhs;
+	case 7: return lhs ^ rhs;
+	case 8: return (int32_t)((uint32_t)lhs << (rhs & 31));
+	case 9: return (int32_t)((uint32_t)lhs >> (rhs & 31));
+	case 10: return lhs >> (rhs & 31);
+	default: return 0;
+	}
+}
+
+static int Opcode_LogNot_1687(Thread_t* t) // 3A: pop v -> push (v == 0)
+{
+	uint32_t v = Thread_Pop(t);
+	Thread_Push(t, (v == 0) ? 1u : 0u);
+	return 0;
+}
+
+static int Opcode_CmpJmp_1687(Thread_t* t) // 3B: <u8 mode> <i16 rel_jmp>, pop rhs, lhs
+{
+	uint8_t mode = RdU8(t);
+	int16_t rel_jmp = (int16_t)RdU16(t);
+	int32_t rhs = (int32_t)Thread_Pop(t);
+	int32_t lhs = (int32_t)Thread_Pop(t);
+	int cond = EvalCmp_1687(mode, lhs, rhs);
+	if((mode & 0x80) == 0)
+		cond = !cond;
+	if(cond)
+		Thread_SetIP(t, (uint32_t)((int32_t)Thread_CurOpIP(t) + rel_jmp));
+	return 0;
+}
+
+static int Opcode_ShiftConst_1687(Thread_t* t) // 3C: <i8 sh>, pop v -> push (sh >= 0 ? v << sh : v >> -sh)
+{
+	int8_t sh = (int8_t)RdU8(t);
+	int32_t v = (int32_t)Thread_Pop(t);
+	uint32_t res = (sh >= 0) ? ((uint32_t)v << (sh & 31)) : (uint32_t)(v >> ((-sh) & 31));
+	Thread_Push(t, res);
+	return 0;
+}
+
+static int Opcode_StoreBinOp_1687(Thread_t* t) // 3E/3F: <u8 mode>, pop/sleb rhs, pop lhs, dst -> *dst = op(lhs, rhs)
+{
+	uint8_t curOp = *(const uint8_t*)ResolvePtr(Thread_CurOpIP(t) | VM_TAG_CODE, t);
+	uint8_t mode = RdU8(t);
+	int32_t rhs = (curOp == 0x3f) ? RdSleb(t) : (int32_t)Thread_Pop(t);
+	int32_t lhs = (int32_t)Thread_Pop(t);
+	uint8_t* dst = (uint8_t*)PopPtr(t);
+	int32_t res = (mode & 0x20) ? EvalCmp_1687(mode & 0x1f, lhs, rhs) : EvalArith_1687(mode & 0x1f, lhs, rhs);
+	if(!dst) return 0;
+	uint8_t sz = (uint8_t)(mode >> 6);
+	if(sz == 2) *(uint32_t*)dst = (uint32_t)res;
+	else if(sz == 1) *(uint16_t*)dst = (uint16_t)res;
+	else *dst = (uint8_t)res;
+	return 0;
+}
+
+static int Opcode_LocalMulAddPop_1687(Thread_t* t) // D8: <u16 off> <sleb scale>, pop addend -> push local[off]*scale + addend
+{
+	uint16_t off = RdU16(t);
+	int32_t scale = RdSleb(t);
+	int32_t addend = (int32_t)Thread_Pop(t);
+	uint32_t lptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	int32_t lval = (int32_t)LoadSized((const uint8_t*)ResolvePtr(lptr, t), 2);
+	Thread_Push(t, (uint32_t)(lval * scale + addend));
+	return 0;
+}
+
+static int Opcode_SelectLocal_1687(Thread_t* t) // E8: <u16 spec>, pop v_false, v_true, cond -> local[off] = cond ? v_true : v_false
+{
+	uint16_t spec = RdU16(t);
+	uint32_t v_false = Thread_Pop(t);
+	uint32_t v_true = Thread_Pop(t);
+	uint32_t cond = Thread_Pop(t);
+	uint32_t val = cond ? v_true : v_false;
+	uint32_t lptr = (Thread_GetFP(t) - (spec & 0x3fff)) | VM_TAG_DATA;
+	uint8_t* dp = (uint8_t*)ResolvePtr(lptr, t);
+	uint32_t sz = (uint32_t)(spec >> 14);
+	if(sz == 2) *(uint32_t*)dp = val;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)val;
+	else *dp = (uint8_t)val;
+	return 0;
+}
+
+static int Opcode_StoreLocalAddLocal_1687(Thread_t* t) // F1: <u16 dst_off> <u16 src_spec> <sleb v> -> local[dst_off] = local[src] + v
+{
+	uint16_t dst_off = RdU16(t);
+	uint16_t src_spec = RdU16(t);
+	int32_t v = RdSleb(t);
+	uint32_t dptr = (Thread_GetFP(t) - dst_off) | VM_TAG_DATA;
+	uint32_t sptr = (Thread_GetFP(t) - (src_spec & 0x3fff)) | VM_TAG_DATA;
+	int32_t res = (int32_t)LoadSized((const uint8_t*)ResolvePtr(sptr, t), 2) + v;
+	uint8_t* dp = (uint8_t*)ResolvePtr(dptr, t);
+	uint32_t sz = (uint32_t)(src_spec >> 14);
+	if(sz == 2) *(uint32_t*)dp = (uint32_t)res;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)res;
+	else *dp = (uint8_t)res;
+	return 0;
+}
+
+
+static int Opcode_DerefLocalCmpJmp_1687(Thread_t* t) // DD: <u8 mode> <i16 rel_jmp> <u16 off> <slebTag disp> <sleb rhs>
+{
+	uint8_t mode = RdU8(t);
+	int16_t rel_jmp = (int16_t)RdU16(t);
+	uint16_t off = RdU16(t);
+	uint32_t sz = 0;
+	int32_t disp = RdSlebTag(t, &sz);
+	int32_t rhs = RdSleb(t);
+	uint32_t lptr = (Thread_GetFP(t) - off) | VM_TAG_DATA;
+	uint32_t base = LoadSized((const uint8_t*)ResolvePtr(lptr, t), 2);
+	const uint8_t* p = (const uint8_t*)ResolvePtr(base + (uint32_t)disp, t);
+	int32_t lhs = 0;
+	if(p)
+	{
+		if(sz == 2) lhs = (int32_t)*(const int32_t*)p;
+		else if(sz == 1) lhs = (int32_t)*(const int16_t*)p;
+		else lhs = (int32_t)*(const int8_t*)p;
+	}
+	int cond = EvalCmp_1687(mode, lhs, rhs);
+	if((mode & 0x80) == 0)
+		cond = !cond;
+	if(cond)
+		Thread_SetIP(t, (uint32_t)((int32_t)Thread_CurOpIP(t) + rel_jmp));
+	return 0;
+}
+
+static int Opcode_LocalScaleAddToLocal_1687(Thread_t* t) // F9: <u16 off1> <i16 imm> <u16 off2> <i16 scale> -> push local[off1] + local[off2]*scale + imm
+{
+	uint16_t off1 = RdU16(t);
+	int16_t imm = (int16_t)RdU16(t);
+	uint16_t off2 = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	uint32_t ptr1 = (Thread_GetFP(t) - off1) | VM_TAG_DATA;
+	uint32_t ptr2 = (Thread_GetFP(t) - off2) | VM_TAG_DATA;
+	int32_t v1 = (int32_t)LoadSized((const uint8_t*)ResolvePtr(ptr1, t), 2);
+	int32_t v2 = (int32_t)LoadSized((const uint8_t*)ResolvePtr(ptr2, t), 2);
+	Thread_Push(t, (uint32_t)(v1 + v2 * (int32_t)scale + (int32_t)imm));
+	return 0;
+}
+
+static int Opcode_LocalScaleAddI32ToLocal_1687(Thread_t* t) // F4: <u16 dst> <i32 imm> <u16 src_spec> <i16 scale>
+{
+	uint16_t dst_off = RdU16(t);
+	int32_t imm = (int32_t)RdU32(t);
+	uint16_t src_spec = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	uint32_t dptr = (Thread_GetFP(t) - dst_off) | VM_TAG_DATA;
+	uint32_t sptr = (Thread_GetFP(t) - (src_spec & 0x3fff)) | VM_TAG_DATA;
+	int32_t sval = (int32_t)LoadSized((const uint8_t*)ResolvePtr(sptr, t), 2);
+	*(uint32_t*)ResolvePtr(dptr, t) = (uint32_t)(sval * (int32_t)scale + imm);
+	return 0;
+}
+
+static int Opcode_LoadLocalArray_1687(Thread_t* t) // FB: <u16 arr_off> <u16 idx_spec> <i16 scale>
+{
+	uint16_t arr_off = RdU16(t);
+	uint16_t idx_spec = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	uint32_t iptr = (Thread_GetFP(t) - (idx_spec & 0x3fff)) | VM_TAG_DATA;
+	int32_t idx = (int32_t)LoadSized((const uint8_t*)ResolvePtr(iptr, t), 2);
+	uint32_t ptr = ((Thread_GetFP(t) - arr_off) | VM_TAG_DATA) + (uint32_t)(idx * (int32_t)scale);
+	Thread_Push(t, LoadSized((const uint8_t*)ResolvePtr(ptr, t), (uint32_t)(idx_spec >> 14)));
+	return 0;
+}
+
+static int Opcode_CallRel_1687(Thread_t* t) // EE: <i16 rel_off> -> call (CurOpIP + rel_off)
+{
+	int16_t rel = (int16_t)RdU16(t);
+	uint32_t target = (uint32_t)((int32_t)Thread_CurOpIP(t) + rel);
+	if(target == 0 || target == 0xffffffffu)
+		return 0;
+	if(Thread_GetFP(t) + 4 >= t->dataSize)
+		ScriptError(MSG_STACK_FULL, t);
+	FramePush(t, Thread_CurOpIP(t) + 3);
+	if(target >= t->codeSize)
+	{
+		char msg[0x100];
+		sprintf(msg, MSG_IP_OUT_OF_RANGE, (unsigned)target);
+		ScriptError(msg, t);
+	}
+	Thread_SetIP(t, target);
+	return 0;
+}
+
+static int Opcode_LocalTestJmp_1687(Thread_t* t) // DE: <i16 rel_off> <u16 spec>
+{
+	int16_t rel = (int16_t)RdU16(t);
+	uint16_t spec = RdU16(t);
+	uint32_t lptr = (Thread_GetFP(t) - (spec & 0x7fff)) | VM_TAG_DATA;
+	int32_t val = (int32_t)LoadSized((const uint8_t*)ResolvePtr(lptr, t), 2);
+	int cond = (spec & 0x8000) ? (val != 0) : (val == 0);
+	if(cond)
+		Thread_SetIP(t, (uint32_t)((int32_t)Thread_CurOpIP(t) + rel));
+	return 0;
+}
+
+/* 1.687: 0x36 <u8 mode> <sleb rhs>, pop lhs -> push EvalCmp_1687(mode, lhs, rhs) */
+static int Opcode_Cmp_1687(Thread_t* t)
+{
+	uint8_t mode = RdU8(t);
+	int32_t rhs = RdSleb(t);
+	int32_t lhs = (int32_t)Thread_Pop(t);
+	Thread_Push(t, (uint32_t)EvalCmp_1687(mode, lhs, rhs));
+	return 0;
+}
+
+/* 1.687: 0x37 <u8 mode> <i16 rel_jmp> <sleb rhs>, pop lhs -> 条件跳转 */
+static int Opcode_CmpImmJmp_1687(Thread_t* t)
+{
+	uint8_t mode = RdU8(t);
+	int16_t rel = (int16_t)RdU16(t);
+	int32_t rhs = RdSleb(t);
+	int32_t lhs = (int32_t)Thread_Pop(t);
+	int cond = EvalCmp_1687(mode & 0x0f, lhs, rhs);
+	if((mode & 0x80) == 0)
+		cond = !cond;
+	if(cond)
+		Thread_SetIP(t, (uint32_t)((int32_t)Thread_CurOpIP(t) + rel));
+	return 0;
+}
+
+/* 1.687: 0xD6 <u16 off> <slebtag disp> -> 压入 *(*(FP - off) + disp) */
+static int Opcode_LoadLocalDeref_1687(Thread_t* t)
+{
+	uint16_t off = RdU16(t);
+	uint32_t sz = 2;
+	int32_t disp = RdSlebTag(t, &sz);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - off) | VM_TAG_DATA, t);
+	const uint8_t* p = (const uint8_t*)ResolvePtr((uint32_t)((int32_t)basePtr + disp), t);
+	Thread_Push(t, (uint32_t)LoadSized(p, sz));
+	return 0;
+}
+
+/* 1.687: 0xDB <u8 mode> <u16 off> <slebtag disp> <sleb rhs> -> 比较 *(*(FP - off) + disp) 与 rhs */
+static int Opcode_LocalDerefCmp_1687(Thread_t* t)
+{
+	uint8_t mode = RdU8(t);
+	uint16_t off = RdU16(t);
+	uint32_t sz = 2;
+	int32_t disp = RdSlebTag(t, &sz);
+	int32_t rhs = RdSleb(t);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - off) | VM_TAG_DATA, t);
+	int32_t lhs = (int32_t)LoadSized((const uint8_t*)ResolvePtr((uint32_t)((int32_t)basePtr + disp), t), sz);
+	Thread_Push(t, (uint32_t)EvalCmp_1687(mode, lhs, rhs));
+	return 0;
+}
+
+/* 1.687: 0xE2 <u8 cnt_m1> (<u16 spec> * (cnt_m1 + 1)) -> 连续弹栈写入多个局部变量 */
+static int Opcode_StoreLocalMulti_1687(Thread_t* t)
+{
+	uint32_t cnt = (uint32_t)RdU8(t) + 1u;
+	uint32_t fp = Thread_GetFP(t);
+	uint32_t i;
+	for(i = 0; i < cnt; i++)
+	{
+		uint16_t spec = RdU16(t);
+		uint32_t lptr = (fp - (uint32_t)(spec & 0x3fffu)) | VM_TAG_DATA;
+		uint8_t* dp = (uint8_t*)ResolvePtr(lptr, t);
+		uint32_t val = Thread_Pop(t);
+		uint32_t sz = (uint32_t)(spec >> 14);
+		if(sz == 2) *(uint32_t*)dp = val;
+		else if(sz == 1) *(uint16_t*)dp = (uint16_t)val;
+		else *dp = (uint8_t)val;
+	}
+	return 0;
+}
+
+/* 1.687: 0xEA <u16 spec> <u16 disp> <sleb val> -> *(*(FP - (spec & 0x3fff)) + disp) = val */
+static int Opcode_StoreLocalDerefImm_1687(Thread_t* t)
+{
+	uint16_t spec = RdU16(t);
+	uint16_t disp = RdU16(t);
+	int32_t val = RdSleb(t);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(spec & 0x3fffu)) | VM_TAG_DATA, t);
+	uint8_t* dp = (uint8_t*)ResolvePtr(basePtr + disp, t);
+	uint32_t sz = (uint32_t)(spec >> 14);
+	if(sz == 2) *(uint32_t*)dp = (uint32_t)val;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)val;
+	else *dp = (uint8_t)val;
+	return 0;
+}
+
+/* 1.687: 0xF2 <u16 off1> <u16 disp1> <u16 spec2> <sleb imm> -> *(*(FP - off1) + disp1) = *(FP - (spec2 & 0x3fff)) + imm */
+static int Opcode_StoreLocalDerefAddLocal_1687(Thread_t* t)
+{
+	uint16_t off1 = RdU16(t);
+	uint16_t disp1 = RdU16(t);
+	uint16_t spec2 = RdU16(t);
+	int32_t imm = RdSleb(t);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - off1) | VM_TAG_DATA, t);
+	uint8_t* dp = (uint8_t*)ResolvePtr(basePtr + disp1, t);
+	int32_t src = *(const int32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(spec2 & 0x3fffu)) | VM_TAG_DATA, t);
+	int32_t res = src + imm;
+	uint32_t sz = (uint32_t)(spec2 >> 14);
+	if(sz == 2) *(uint32_t*)dp = (uint32_t)res;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)res;
+	else *dp = (uint8_t)res;
+	return 0;
+}
+
+
+/* 1.687: 0xF5 <u16 off_dst> <u16 off_base> <i16 imm> <u16 spec_idx> <i16 scale> */
+static int Opcode_LocalScaleAddToDeref_1687(Thread_t* t)
+{
+	uint16_t offDst = RdU16(t);
+	uint16_t offBase = RdU16(t);
+	int16_t imm = (int16_t)RdU16(t);
+	uint16_t specIdx = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	uint8_t* dp = (uint8_t*)ResolvePtr((Thread_GetFP(t) - offDst) | VM_TAG_DATA, t);
+	int32_t baseVal = *(const int32_t*)ResolvePtr((Thread_GetFP(t) - offBase) | VM_TAG_DATA, t);
+	int32_t idxVal = *(const int32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(specIdx & 0x3fffu)) | VM_TAG_DATA, t);
+	int32_t res = idxVal * (int32_t)scale + (int32_t)imm + baseVal;
+	uint32_t sz = (uint32_t)(specIdx >> 14);
+	if(sz == 2) *(uint32_t*)dp = (uint32_t)res;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)res;
+	else *dp = (uint8_t)res;
+	return 0;
+}
+
+static void WriteSized_1687(uint8_t* dp, uint32_t sz, int32_t val)
+{
+	if(sz == 2) *(uint32_t*)dp = (uint32_t)val;
+	else if(sz == 1) *(uint16_t*)dp = (uint16_t)val;
+	else *dp = (uint8_t)val;
+}
+
+/* 1.687: 0xD7 <u16 off> <u16 disp> <slebtag val> -> *(*(FP - off) + disp) = val */
+static int Opcode_StoreLocalDerefTag_1687(Thread_t* t)
+{
+	uint16_t off = RdU16(t);
+	uint16_t disp = RdU16(t);
+	uint32_t sz = 2;
+	int32_t val = RdSlebTag(t, &sz);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - off) | VM_TAG_DATA, t);
+	WriteSized_1687((uint8_t*)ResolvePtr(basePtr + disp, t), sz, val);
+	return 0;
+}
+
+/* 1.687: 0xDF <i16 rel> <u16 spec> <slebtag disp> -> 按 *(*(FP - (spec & 0x7fff)) + disp) 零/非零条件跳转 */
+static int Opcode_LocalDerefTestJmp_1687(Thread_t* t)
+{
+	int16_t rel = (int16_t)RdU16(t);
+	uint16_t spec = RdU16(t);
+	uint32_t sz = 2;
+	int32_t disp = RdSlebTag(t, &sz);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(spec & 0x7fffu)) | VM_TAG_DATA, t);
+	int32_t val = (int32_t)LoadSized((const uint8_t*)ResolvePtr((uint32_t)((int32_t)basePtr + disp), t), sz);
+	int cond = (spec & 0x8000u) ? (val != 0) : (val == 0);
+	if(cond)
+		Thread_SetIP(t, (uint32_t)((int32_t)Thread_CurOpIP(t) + rel));
+	return 0;
+}
+
+/* 1.687: 0xE9 <u16 spec> <u16 disp>, pop val -> *(*(FP - (spec & 0x3fff)) + disp) = val */
+static int Opcode_StoreLocalDerefPop_1687(Thread_t* t)
+{
+	uint16_t spec = RdU16(t);
+	uint16_t disp = RdU16(t);
+	int32_t val = (int32_t)Thread_Pop(t);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(spec & 0x3fffu)) | VM_TAG_DATA, t);
+	WriteSized_1687((uint8_t*)ResolvePtr(basePtr + disp, t), (uint32_t)(spec >> 14), val);
+	return 0;
+}
+
+/* 1.687: 0xEC <sleb len>, pop src, dst -> memcpy(dst, src, len) */
+static int Opcode_Memcpy_1687(Thread_t* t)
+{
+	int32_t len = RdSleb(t);
+	const void* src = PopPtr(t);
+	void* dst = PopPtr(t);
+	if(len > 0 && dst && src)
+		memcpy(dst, src, (size_t)len);
+	return 0;
+}
+
+/* 1.687: 0xED <u16 off> <sleb len>, pop dst -> memcpy(dst, FP - off, len) */
+static int Opcode_MemcpyLocal_1687(Thread_t* t)
+{
+	uint16_t off = RdU16(t);
+	int32_t len = RdSleb(t);
+	void* dst = PopPtr(t);
+	const void* src = ResolvePtr((Thread_GetFP(t) - off) | VM_TAG_DATA, t);
+	if(len > 0 && dst && src)
+		memcpy(dst, src, (size_t)len);
+	return 0;
+}
+
+/* 1.687: 0xF7 <u16 spec> <u16 disp> <i16 scale>, pop base -> push (*(*(FP - (spec & 0x3fff)) + disp) * scale + base) */
+static int Opcode_LocalDerefScaleAdd_1687(Thread_t* t)
+{
+	uint16_t spec = RdU16(t);
+	uint16_t disp = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	int32_t base = (int32_t)Thread_Pop(t);
+	uint32_t basePtr = *(const uint32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(spec & 0x3fffu)) | VM_TAG_DATA, t);
+	int32_t val = (int32_t)LoadSized((const uint8_t*)ResolvePtr(basePtr + disp, t), (uint32_t)(spec >> 14));
+	Thread_Push(t, (uint32_t)(val * (int32_t)scale + base));
+	return 0;
+}
+
+/* 1.687: 0xFA <i32 imm> <u16 spec> <i16 scale> -> push *( *(FP - (spec & 0x3fff)) * scale + imm ) */
+static int Opcode_LoadGlobalScale_1687(Thread_t* t)
+{
+	int32_t imm = (int32_t)RdU32(t);
+	uint16_t spec = RdU16(t);
+	int16_t scale = (int16_t)RdU16(t);
+	int32_t idx = *(const int32_t*)ResolvePtr((Thread_GetFP(t) - (uint32_t)(spec & 0x3fffu)) | VM_TAG_DATA, t);
+	const uint8_t* p = (const uint8_t*)ResolvePtr((uint32_t)(idx * (int32_t)scale + imm), t);
+	Thread_Push(t, (uint32_t)LoadSized(p, (uint32_t)(spec >> 14)));
+	return 0;
+}
+
+/* 1.687: 0x44 -> 3D 向量模长 (int32)(sqrt(x^2 + y^2 + z^2)) */
+static int Opcode_Vec3Len_1687(Thread_t* t)
+{
+	int32_t z = (int32_t)Thread_Pop(t);
+	int32_t y = (int32_t)Thread_Pop(t);
+	int32_t x = (int32_t)Thread_Pop(t);
+	double d = sqrt((double)x * (double)x + (double)y * (double)y + (double)z * (double)z);
+	Thread_Push(t, (uint32_t)(int32_t)d);
+	return 0;
+}
+
+/* 1.687: 0x45 -> 3D 欧拉角旋转 (dstPtr, srcPtr, rx, ry, rz) */
+static int Opcode_Vec3Rotate_1687(Thread_t* t)
+{
+	int32_t rz = (int32_t)Thread_Pop(t);
+	int32_t ry = (int32_t)Thread_Pop(t);
+	int32_t rx = (int32_t)Thread_Pop(t);
+	const int32_t* src = (const int32_t*)PopPtr(t);
+	int32_t* dst = (int32_t*)PopPtr(t);
+	const double deg2rad = 3.14159265358979323846 / (180.0 * 65536.0);
+	double x = (double)src[0], y = (double)src[1], z = (double)src[2];
+	double sx = sin((double)rx * deg2rad), cx = cos((double)rx * deg2rad);
+	double sy = sin((double)ry * deg2rad), cy = cos((double)ry * deg2rad);
+	double sz = sin((double)rz * deg2rad), cz = cos((double)rz * deg2rad);
+	double y1 = y * cx - z * sx, z1 = y * sx + z * cx;
+	double x2 = x * cy + z1 * sy, z2 = -x * sy + z1 * cy;
+	double x3 = x2 * cz - y1 * sz, y3 = x2 * sz + y1 * cz;
+	dst[0] = (int32_t)llround(x3);
+	dst[1] = (int32_t)llround(y3);
+	dst[2] = (int32_t)llround(z2);
+	return 0;
+}
+
+/* 1.687: 0x46 -> 线性插值 Lerp(a, b, num, den) */
+static int Opcode_LerpRatio_1687(Thread_t* t)
+{
+	int32_t den = (int32_t)Thread_Pop(t);
+	int32_t num = (int32_t)Thread_Pop(t);
+	int32_t b = (int32_t)Thread_Pop(t);
+	int32_t a = (int32_t)Thread_Pop(t);
+	double frac = (den != 0) ? ((double)num / (double)den) : 0.0;
+	if(frac < 0.0) frac = 0.0;
+	if(frac > 1.0) frac = 1.0;
+	Thread_Push(t, (uint32_t)(int32_t)llround((double)a + ((double)b - (double)a) * frac));
+	return 0;
+}
+
+/* 1.687: 0x47 -> Q16.16 线性插值 Lerp(a, b, t_q16) */
+static int Opcode_LerpQ16_1687(Thread_t* t)
+{
+	int32_t tq = (int32_t)Thread_Pop(t);
+	int32_t b = (int32_t)Thread_Pop(t);
+	int32_t a = (int32_t)Thread_Pop(t);
+	double frac = (double)tq / 65536.0;
+	if(frac < 0.0) frac = 0.0;
+	if(frac > 1.0) frac = 1.0;
+	Thread_Push(t, (uint32_t)(int32_t)llround((double)a + ((double)b - (double)a) * frac));
+	return 0;
+}
+
+/* 1.687: 0x55 -> Q16.16 幂运算 pow(x, y) */
+static int Opcode_PowQ16_1687(Thread_t* t)
+{
+	int32_t y = (int32_t)Thread_Pop(t);
+	int32_t x = (int32_t)Thread_Pop(t);
+	double res = pow((double)x / 65536.0, (double)y / 65536.0) * 65536.0;
+	Thread_Push(t, (uint32_t)(int32_t)llround(res));
+	return 0;
+}
+
+/* 1.687: 0x56 -> Q16.16 定点乘法 (a * b) >> 16 */
+static int Opcode_MulQ16_1687(Thread_t* t)
+{
+	int64_t b = (int32_t)Thread_Pop(t);
+	int64_t a = (int32_t)Thread_Pop(t);
+	Thread_Push(t, (uint32_t)(int32_t)((a * b) >> 16));
+	return 0;
+}
+
+/* 1.687: 0x57 -> Q16.16 定点除法 (a << 16) / b */
+static int Opcode_DivQ16_1687(Thread_t* t)
+{
+	int32_t b = (int32_t)Thread_Pop(t);
+	int32_t a = (int32_t)Thread_Pop(t);
+	int32_t res = (b != 0) ? (int32_t)llround(((double)a / (double)b) * 65536.0) : 0;
+	Thread_Push(t, (uint32_t)res);
+	return 0;
+}
+
+/* 1.687: 0x58/0x59/0x5A/0x5B -> 4D int32/Q16 向量二元运算 (dst, a, b) */
+static int Opcode_Vec4BinOp_1687(Thread_t* t)
+{
+	uint8_t op = *(const uint8_t*)ResolvePtr(Thread_CurOpIP(t) | VM_TAG_CODE, t);
+	const int32_t* b = (const int32_t*)PopPtr(t);
+	const int32_t* a = (const int32_t*)PopPtr(t);
+	int32_t* dst = (int32_t*)PopPtr(t);
+	int i;
+	for(i = 0; i < 4; i++)
+	{
+		if(op == 0x58) dst[i] = a[i] + b[i];
+		else if(op == 0x59) dst[i] = a[i] - b[i];
+		else if(op == 0x5A) dst[i] = (int32_t)(((int64_t)a[i] * (int64_t)b[i]) >> 16);
+		else dst[i] = (b[i] != 0) ? (int32_t)llround(((double)a[i] / (double)b[i]) * 65536.0) : 0;
+	}
+	return 0;
+}
+
+/* 1.687: 0x5D -> 4D 向量归一化 */
+static int Opcode_Vec4Norm_1687(Thread_t* t)
+{
+	const int32_t* src = (const int32_t*)PopPtr(t);
+	int32_t* dst = (int32_t*)PopPtr(t);
+	double lenSq = 0.0;
+	int i;
+	for(i = 0; i < 4; i++)
+	{
+		double v = (double)src[i] / 65536.0;
+		lenSq += v * v;
+	}
+	if(lenSq > 0.0)
+	{
+		double inv = 65536.0 / sqrt(lenSq);
+		for(i = 0; i < 4; i++)
+			dst[i] = (int32_t)llround(((double)src[i] / 65536.0) * inv);
+	}
+	else
+	{
+		for(i = 0; i < 4; i++)
+			dst[i] = 0;
+	}
+	return 0;
+}
+
+/* 1.687: 0x5E/0x5F -> 4D 向量标量 Q16 乘/除 */
+static int Opcode_Vec4Scale_1687(Thread_t* t)
+{
+	uint8_t op = *(const uint8_t*)ResolvePtr(Thread_CurOpIP(t) | VM_TAG_CODE, t);
+	int32_t s = (int32_t)Thread_Pop(t);
+	const int32_t* src = (const int32_t*)PopPtr(t);
+	int32_t* dst = (int32_t*)PopPtr(t);
+	int i;
+	for(i = 0; i < 4; i++)
+	{
+		if(op == 0x5E) dst[i] = (int32_t)(((int64_t)src[i] * (int64_t)s) >> 16);
+		else dst[i] = (s != 0) ? (int32_t)llround(((double)src[i] / (double)s) * 65536.0) : 0;
+	}
+	return 0;
+}
+
+/* 1.687: 0x65 -> 结构体数组 memcmp 查找 (arrayPtr, stride, count, keyPtr) -> index 或 -1 */
+static int Opcode_ArrayFind_1687(Thread_t* t)
+{
+	const uint8_t* key = (const uint8_t*)PopPtr(t);
+	uint32_t count = Thread_Pop(t);
+	uint32_t stride = Thread_Pop(t);
+	const uint8_t* arr = (const uint8_t*)PopPtr(t);
+	uint32_t i;
+	int32_t found = -1;
+	for(i = 0; i < count; i++)
+	{
+		if(memcmp(arr + (size_t)i * stride, key, stride) == 0)
+		{
+			found = (int32_t)i;
+			break;
+		}
+	}
+	Thread_Push(t, (uint32_t)found);
+	return 0;
+}
+
+/* 1.687: 0x77 -> 查询内部系统度量 kind -> int32 (未知返回 -1) */
+static int Opcode_SysMetric_1687(Thread_t* t)
+{
+	int32_t kind = (int32_t)Thread_Pop(t);
+	int32_t ret = -1;
+	static int s_op77Logs = 0;
+	if(s_op77Logs < 5)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[128];
+		snprintf(lbuf, sizeof(lbuf), "[Op77] ip=0x%X kind=%d -> %d",
+			(unsigned)Thread_CurOpIP(t), (int)kind, (int)ret);
+		OsSwitch_BootLog(lbuf);
+		s_op77Logs++;
+	}
+	Thread_Push(t, (uint32_t)ret);
+	return 0;
+}
+
+/* 1.687: 0x7C -> 脚本正则/文本搜索占位 (outBuf, pattern) -> 0 */
+static int Opcode_TextSearch_1687(Thread_t* t)
+{
+	const char* pat = (const char*)PopPtr(t);
+	void* outBuf = PopPtr(t);
+	int32_t ret = 0;
+	static int s_op7cLogs = 0;
+	if(s_op7cLogs < 5)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "[Op7C] ip=0x%X out=%p pat=%s -> %d",
+			(unsigned)Thread_CurOpIP(t), outBuf, pat ? pat : "(null)", (int)ret);
+		OsSwitch_BootLog(lbuf);
+		s_op7cLogs++;
+	}
+	Thread_Push(t, (uint32_t)ret);
+	return 0;
+}
+
+/* 1.687: 0xEF <u32 spec> -> 间接 Call: 从 *(spec & 0x3fffffff) 读取目标代码地址（宽度 spec >> 30），
+ * 非零则 FramePush(CurOpIP + 5) 并跳转至 target */
+static int Opcode_CallPtr_1687(Thread_t* t)
+{
+	uint32_t spec = RdU32(t);
+	uint32_t addr = spec & 0x3fffffffu;
+	uint32_t sz = spec >> 30;
+	const uint8_t* p = (const uint8_t*)ResolvePtr(addr, t);
+	uint32_t target = (uint32_t)LoadSized(p, sz);
+	if(target == 0)
+		return 0;
+	if(target >= t->codeSize)
+	{
+		char msg[0x100];
+		sprintf(msg, MSG_IP_OUT_OF_RANGE, (unsigned)target);
+		ScriptError(msg, t);
+	}
+	if(Thread_GetFP(t) + 4 >= t->dataSize)
+		ScriptError(MSG_STACK_FULL, t);
+	FramePush(t, Thread_CurOpIP(t) + 5);
+	Thread_SetIP(t, target);
+	return 0;
+}
+
+static int Opcode_Stub_1687(Thread_t* t)
+{
+	extern void OsSwitch_BootLog(const char* msg);
+	char buf[160];
+	uint32_t ip = Thread_CurOpIP(t);
+	uint8_t op = *(const uint8_t*)ResolvePtr(ip | VM_TAG_CODE, t);
+	snprintf(buf, sizeof(buf), "[VmError] Unimplemented 1.687 opcode=0x%02X at IP=0x%08X", op, ip);
+	OsSwitch_BootLog(buf);
+	ScriptError(buf, t);
+	return 1;
+}
+
+static int Opcode_JmpCond_1687(Thread_t* t) // 15 for 1.687
+{
+	uint8_t mode = RdU8(t);
+	uint32_t target = (mode & 8) ? (uint32_t)((int32_t)Thread_CurOpIP(t) + (int16_t)RdU16(t)) : Thread_Pop(t);
+	int32_t v = (int32_t)Thread_Pop(t);
+	int cond = 0;
+	switch(mode & 7)
+	{
+	case 0: cond = (v != 0); break;
+	case 1: cond = (v == 0); break;
+	case 2: cond = (v < 0); break;
+	case 3: cond = (v <= 0); break;
+	case 4: cond = (v > 0); break;
+	case 5: cond = (v >= 0); break;
+	}
+	if(cond)
+		Thread_SetIP(t, target);
+	return 0;
+}
+
 void Vm_OptableMainInit(void)
 {
 	static const OpEntry_t ops[] = {
 		{0x00, Opcode_PushI8, GEN_FIRST, GEN_LAST},
 		{0x01, Opcode_PushI16, GEN_FIRST, GEN_LAST},
 		{0x02, Opcode_PushI32, GEN_FIRST, GEN_LAST},
+		{0x03, Opcode_PushMulti, GEN_1_670, GEN_LAST},
 		{0x04, Opcode_PushLocalAddr, GEN_FIRST, GEN_LAST},
 		{0x05, Opcode_PushCodeAddr, GEN_FIRST, GEN_LAST},
 		{0x06, Opcode_PushCodeOff, GEN_FIRST, GEN_LAST},
@@ -1311,12 +2831,25 @@ void Vm_OptableMainInit(void)
 		{0x0a, Opcode_Store, GEN_FIRST, GEN_LAST},
 		{0x0b, Opcode_StoreInline, GEN_FIRST, GEN_LAST},
 		{0x0c, Opcode_StoreMulti, GEN_FIRST, GEN_LAST},
+		{0x0d, Opcode_StoreImm, GEN_1_670, GEN_LAST},
+		{0x0e, Opcode_StoreLocalImm, GEN_1_670, GEN_LAST},
+		{0x0f, Opcode_StoreLocal, GEN_1_667, GEN_LAST},
 		{0x10, Opcode_PushFp, GEN_FIRST, GEN_LAST},
 		{0x11, Opcode_SetFp, GEN_FIRST, GEN_LAST},
+		{0x12, Opcode_AdjFp, GEN_1_667, GEN_LAST},
+		{0x13, Opcode_JmpRel16, GEN_1_670, GEN_LAST},
 		{0x14, Opcode_Jmp, GEN_FIRST, GEN_LAST},
 		{0x15, Opcode_Jcc, GEN_FIRST, GEN_LAST},
 		{0x16, Opcode_Call, GEN_FIRST, GEN_LAST},
 		{0x17, Opcode_Ret, GEN_FIRST, GEN_LAST},
+		{0x18, Opcode_LoadAbs, GEN_1_667, GEN_LAST},
+		{0x19, Opcode_PushLocal, GEN_1_667, GEN_LAST},
+		{0x1a, Opcode_PushLocalAdd, GEN_1_667, GEN_LAST},
+		{0x1b, Opcode_PushLocalIndex, GEN_1_667, GEN_LAST},
+		{0x1c, Opcode_PushLocalShl, GEN_1_667, GEN_LAST},
+		{0x1d, Opcode_MulLocal, GEN_1_667, GEN_LAST},
+		{0x1e, Opcode_DivLocal, GEN_1_667, GEN_LAST},
+		{0x1f, Opcode_LoadRel, GEN_1_667, GEN_LAST},
 		{0x20, Opcode_Add, GEN_FIRST, GEN_LAST},
 		{0x21, Opcode_Sub, GEN_FIRST, GEN_LAST},
 		{0x22, Opcode_Mul, GEN_FIRST, GEN_LAST},
@@ -1329,6 +2862,10 @@ void Vm_OptableMainInit(void)
 		{0x29, Opcode_Shl, GEN_FIRST, GEN_LAST},
 		{0x2a, Opcode_Shr, GEN_FIRST, GEN_LAST},
 		{0x2b, Opcode_Sar, GEN_FIRST, GEN_LAST},
+		{0x2c, Opcode_AddImm, GEN_1_667, GEN_LAST},
+		{0x2d, Opcode_MulImm, GEN_1_667, GEN_LAST},
+		{0x2e, Opcode_MulAddImm, GEN_1_667, GEN_LAST},
+		{0x2f, Opcode_DivImm, GEN_1_667, GEN_LAST},
 		{0x30, Opcode_Eq, GEN_FIRST, GEN_LAST},
 		{0x31, Opcode_Ne, GEN_FIRST, GEN_LAST},
 		{0x32, Opcode_Le, GEN_FIRST, GEN_LAST},
@@ -1338,9 +2875,12 @@ void Vm_OptableMainInit(void)
 		{0x38, Opcode_Land, GEN_FIRST, GEN_LAST},
 		{0x39, Opcode_Lor, GEN_FIRST, GEN_LAST},
 		{0x3a, Opcode_Lnot, GEN_FIRST, GEN_LAST},
+		{0x3b, Opcode_Jcmp, GEN_1_667, GEN_LAST},
+		{0x3c, Opcode_ShiftImm, GEN_1_667, GEN_LAST},
 		{0x40, Opcode_Select, GEN_FIRST, GEN_LAST},
 		{0x42, Opcode_Muldiv, GEN_FIRST, GEN_LAST},
 		{0x43, Opcode_Atan2, GEN_1_69_472, GEN_LAST},
+		{0x44, Opcode_Vec3Len_1687, GEN_1_669, GEN_LAST},
 		{0x48, Opcode_Sin, GEN_FIRST, GEN_LAST},
 		{0x49, Opcode_Cos, GEN_FIRST, GEN_LAST},
 		{0x50, Opcode_Add64, GEN_1_69_472, GEN_LAST},
@@ -1352,6 +2892,8 @@ void Vm_OptableMainInit(void)
 		{0x61, Opcode_Memclr, GEN_FIRST, GEN_LAST},
 		{0x62, Opcode_Memset, GEN_FIRST, GEN_LAST},
 		{0x63, Opcode_Memcmp, GEN_FIRST, GEN_LAST},
+		{0x64, Opcode_ArrayFill, GEN_FIRST, GEN_LAST},
+		{0x65, Opcode_ArrayFind_1687, GEN_1_667, GEN_LAST},
 		{0x66, Opcode_Strstr, GEN_1_529, GEN_LAST},
 		{0x67, Opcode_Strreplace, GEN_FIRST, GEN_LAST},
 		{0x68, Opcode_Strlen, GEN_FIRST, GEN_LAST},
@@ -1365,6 +2907,7 @@ void Vm_OptableMainInit(void)
 		{0x6f, Opcode_Sprintf, GEN_FIRST, GEN_LAST},
 		{0x70, Opcode_Lalloc, GEN_FIRST, GEN_LAST},
 		{0x71, Opcode_Lfree, GEN_FIRST, GEN_LAST},
+		{0x73, Opcode_Pop, GEN_1_670, GEN_LAST},
 		{0x74, Opcode_WatchMode, GEN_FIRST, GEN_LAST},
 		{0x75, Opcode_WatchAdd, GEN_FIRST, GEN_LAST},
 		{0x78, Opcode_ConfirmBox, GEN_FIRST, GEN_LAST},
@@ -1386,7 +2929,85 @@ void Vm_OptableMainInit(void)
 		{0x81, Opcode_Sys81, GEN_1_69_451, GEN_LAST},
 		{0xd0, Opcode_Eval, GEN_1_535, GEN_LAST},
 		{0xe0, Opcode_Ext2, GEN_1_588, GEN_LAST},
+		{0xe3, Opcode_PushLocalMulti, GEN_1_670, GEN_LAST},
+		{0xe4, Opcode_LoadLocalRel, GEN_1_670, GEN_LAST},
+		{0xe5, Opcode_LoadLocalIdx, GEN_1_670, GEN_LAST},
+		{0xe6, Opcode_StoreLocalAdd, GEN_1_670, GEN_LAST},
+		{0xe7, Opcode_StoreLocalMulAdd, GEN_1_670, GEN_LAST},
 		{0xef, Opcode_Obgi, GEN_FIRST, GEN_LAST},
 	};
 	Vm_FillTable(vm_optable_main, OPFAM_MAIN, ops, BGI_COUNTOF(ops));
+	if(gEngine->gen == GEN_1_687)
+	{
+		vm_optable_main[0x15] = Opcode_JmpCond_1687;
+		vm_optable_main[0x3a] = Opcode_LogNot_1687;
+		vm_optable_main[0x3b] = Opcode_CmpJmp_1687;
+		vm_optable_main[0x3c] = Opcode_ShiftConst_1687;
+		vm_optable_main[0x3e] = Opcode_StoreBinOp_1687;
+		vm_optable_main[0x3f] = Opcode_StoreBinOp_1687;
+		vm_optable_main[0xd4] = Opcode_LoadLocal32_1687;
+		vm_optable_main[0xd5] = Opcode_AddLocal32_1687;
+		vm_optable_main[0xd8] = Opcode_LocalMulAddPop_1687;
+		vm_optable_main[0xda] = Opcode_LocalCmp_1687;
+		vm_optable_main[0xdc] = Opcode_LocalCmpJmp_1687;
+		vm_optable_main[0xdd] = Opcode_DerefLocalCmpJmp_1687;
+		vm_optable_main[0xde] = Opcode_LocalTestJmp_1687;
+		vm_optable_main[0xe8] = Opcode_SelectLocal_1687;
+		vm_optable_main[0xee] = Opcode_CallRel_1687;
+		vm_optable_main[0xef] = Opcode_CallPtr_1687;
+		vm_optable_main[0xf0] = Opcode_StoreLocalAddU32_1687;
+		vm_optable_main[0xf1] = Opcode_StoreLocalAddLocal_1687;
+		vm_optable_main[0xf4] = Opcode_LocalScaleAddI32ToLocal_1687;
+		vm_optable_main[0xf8] = Opcode_LocalScaleAdd_1687;
+		vm_optable_main[0xf9] = Opcode_LocalScaleAddToLocal_1687;
+		vm_optable_main[0xfb] = Opcode_LoadLocalArray_1687;
+		vm_optable_main[0x36] = Opcode_Cmp_1687;
+		vm_optable_main[0x37] = Opcode_CmpImmJmp_1687;
+		vm_optable_main[0xd6] = Opcode_LoadLocalDeref_1687;
+		vm_optable_main[0xdb] = Opcode_LocalDerefCmp_1687;
+		vm_optable_main[0xe2] = Opcode_StoreLocalMulti_1687;
+		vm_optable_main[0xea] = Opcode_StoreLocalDerefImm_1687;
+		vm_optable_main[0xf2] = Opcode_StoreLocalDerefAddLocal_1687;
+		vm_optable_main[0xf5] = Opcode_LocalScaleAddToDeref_1687;
+		vm_optable_main[0x44] = Opcode_Vec3Len_1687;
+		vm_optable_main[0x45] = Opcode_Vec3Rotate_1687;
+		vm_optable_main[0x46] = Opcode_LerpRatio_1687;
+		vm_optable_main[0x47] = Opcode_LerpQ16_1687;
+		vm_optable_main[0x55] = Opcode_PowQ16_1687;
+		vm_optable_main[0x56] = Opcode_MulQ16_1687;
+		vm_optable_main[0x57] = Opcode_DivQ16_1687;
+		vm_optable_main[0x58] = Opcode_Vec4BinOp_1687;
+		vm_optable_main[0x59] = Opcode_Vec4BinOp_1687;
+		vm_optable_main[0x5a] = Opcode_Vec4BinOp_1687;
+		vm_optable_main[0x5b] = Opcode_Vec4BinOp_1687;
+		vm_optable_main[0x5d] = Opcode_Vec4Norm_1687;
+		vm_optable_main[0x5e] = Opcode_Vec4Scale_1687;
+		vm_optable_main[0x5f] = Opcode_Vec4Scale_1687;
+		vm_optable_main[0x65] = Opcode_ArrayFind_1687;
+		vm_optable_main[0x77] = Opcode_SysMetric_1687;
+		vm_optable_main[0x7c] = Opcode_TextSearch_1687;
+		vm_optable_main[0xd7] = Opcode_StoreLocalDerefTag_1687;
+		vm_optable_main[0xdf] = Opcode_LocalDerefTestJmp_1687;
+		vm_optable_main[0xe9] = Opcode_StoreLocalDerefPop_1687;
+		vm_optable_main[0xec] = Opcode_Memcpy_1687;
+		vm_optable_main[0xed] = Opcode_MemcpyLocal_1687;
+		vm_optable_main[0xf7] = Opcode_LocalDerefScaleAdd_1687;
+		vm_optable_main[0xfa] = Opcode_LoadGlobalScale_1687;
+	}
+	{
+		static const uint8_t stubs1687[] = {
+			0xd6, 0xd7, 0xd8, 0xdd, 0xde, 0xdf, 0xe2, 0xe8, 0xe9, 0xea,
+			0xec, 0xed, 0xee, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xf7, 0xf8,
+			0xf9, 0xfa, 0xfb, 0xff,
+			0x0f, 0x1b, 0x1c, 0x1d, 0x1e, 0x37, 0x3a, 0x3b, 0x3c, 0x3e,
+			0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x5d, 0x5e,
+			0x5f, 0x7d, 0x7e
+		};
+		size_t si;
+		for(si = 0; si < BGI_COUNTOF(stubs1687); si++)
+		{
+			if(!vm_optable_main[stubs1687[si]])
+				vm_optable_main[stubs1687[si]] = Opcode_Stub_1687;
+		}
+	}
 }

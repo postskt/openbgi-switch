@@ -30,8 +30,45 @@
  * lower-cased so that matching is case-insensitive.
  */
 #include "bgi/file.h"
+#include <stdlib.h>
 #include "bgi/strutil.h"
 #include "bgi/os.h"
+#ifdef __SWITCH__
+#include <switch.h>
+extern void OsSwitch_PerfAddIoTicks(uint64_t dt);
+#endif
+
+static int ArcEntry_Cmp(const void* a, const void* b)
+{
+	return strcmp(((const ArcEntry_t*)a)->name, ((const ArcEntry_t*)b)->name);
+}
+
+static const ArcEntry_t* FileSet_FindEntry(const FileSet_t* s, const char* name)
+{
+	ArcEntry_t key;
+	if(!s->entries || s->count <= 0)
+		return NULL;
+	strncpy(key.name, name, sizeof(key.name) - 1);
+	key.name[sizeof(key.name) - 1] = '\0';
+	SjisStrLwr(key.name);
+	return (const ArcEntry_t*)bsearch(&key, s->entries, (size_t)s->count, sizeof(ArcEntry_t), ArcEntry_Cmp);
+}
+
+static void FileSet_CloseCached(FileSet_t* s)
+{
+	if(s->cachedOpen)
+	{
+		File_Dtor(&s->cachedFile);
+		s->cachedOpen = 0;
+	}
+#ifdef __SWITCH__
+	if(s->fileLock)
+	{
+		BGI_Free(s->fileLock);
+		s->fileLock = NULL;
+	}
+#endif
+}
 
 FileSet_t* gArcMgr; // the head of the archive manager chain
 
@@ -44,11 +81,14 @@ static const FileSetVtbl_t FileSet_Vtbl;
 // the base-class part of the constructor, shared with FileSetList
 static void FileSet_BaseCtor(FileSet_t* s)
 {
-	memset(s, 0, 0x11c); // 0x11c: the original's object size; the allocation is zeroed anyway
+	memset(s, 0, sizeof(FileSet_t));
 	s->vt = &FileSet_Vtbl;
 	s->loaded = 0;
 	s->next = NULL;
 	s->entries = NULL;
+	File_Ctor(&s->cachedFile);
+	s->cachedOpen = 0;
+	s->fileLock = NULL;
 }
 
 FileSet_t* FileSet_New(void)
@@ -63,6 +103,7 @@ FileSet_t* FileSet_New(void)
 static void FileSet_BaseDtor(FileSet_t* s)
 {
 	s->loaded = 0;
+	FileSet_CloseCached(s);
 	if(s->next)
 	{
 		FileSet_BaseDtor(s->next); // (recursion in the original)
@@ -121,6 +162,24 @@ static uint32_t FileSet_LoadIndex(FileSet_t* s, const char* path)
 		r = ARC_ERR_INDEX_MAGIC;
 		File_Close(&f);
 	}
+#ifdef __SWITCH__
+	if(r != 0)
+	{
+		static int s_arcErrLog = 0;
+		if(s_arcErrLog < 15)
+		{
+			FILE* fp = ((FILE*)0);
+			if(fp)
+			{
+				fprintf(fp, "[Boot169] FileSet_LoadIndex failed r=0x%x path=%s\n", (unsigned)r, path ? path : "(null)");
+				fflush(fp);
+				fclose(fp);
+				fp = NULL;
+			}
+			s_arcErrLog++;
+		}
+	}
+#endif
 	else
 	{
 		// the two index formats are converted to ArcEntry_t on loading; the
@@ -155,6 +214,8 @@ static uint32_t FileSet_LoadIndex(FileSet_t* s, const char* path)
 			SjisStrLwr(s->entries[i].name);
 		}
 		BGI_Free(raw);
+		if(s->count > 1)
+			qsort(s->entries, (size_t)s->count, sizeof(ArcEntry_t), ArcEntry_Cmp);
 		strcpy(s->name, path);
 		SjisStrLwr(s->name);
 		s->loaded = 1;
@@ -174,21 +235,27 @@ static int FileSet_Matches(FileSet_t* s, const char* path)
 	strcpy(buf, path);
 	SjisStrLwr(buf);
 	if(!s->loaded)
-		return (!s->name[0] || strcmp(buf, s->name) == 0) && FileSet_LoadIndex(s, path) == 0;
+	{
+		if(!(!s->name[0] || strcmp(buf, s->name) == 0))
+			return 0;
+#ifdef __SWITCH__
+		extern uint64_t OsSwitch_BootNowTick(void);
+		extern void OsSwitch_BootProfAddArc(uint64_t dt);
+		uint64_t t0 = OsSwitch_BootNowTick();
+		uint32_t rc = FileSet_LoadIndex(s, path);
+		OsSwitch_BootProfAddArc(OsSwitch_BootNowTick() - t0);
+		return rc == 0;
+#else
+		return FileSet_LoadIndex(s, path) == 0;
+#endif
+	}
 	return strcmp(buf, s->name) == 0;
 }
 
 // 1 when the archive has an entry of that name (case-insensitive)
 static int FileSet_Contains(FileSet_t* s, const char* name)
 {
-	char buf[0x104];
-	int i;
-	strcpy(buf, name);
-	SjisStrLwr(buf);
-	for(i = 0; i < s->count; i++)
-		if(strcmp(s->entries[i].name, buf) == 0)
-			return 1;
-	return 0;
+	return FileSet_FindEntry(s, name) != NULL;
 }
 
 // copies the archive name to dst (when given) if `name` exists; 1 when it does
@@ -209,64 +276,57 @@ static int FileSet_ArcNameFor(FileSet_t* s, char* dst, const char* name)
  */
 static uint32_t FileSet_ReadRange(FileSet_t* s, void* dst, const char* name, uint32_t off, uint32_t size)
 {
-	char buf[0x104];
-	int i;
-	File_t f;
 	uint32_t r;
-	ArcEntry_t* e;
-
-	strcpy(buf, name);
-	SjisStrLwr(buf);
-	for(i = 0; i < s->count; i++)
-		if(strcmp(s->entries[i].name, buf) == 0)
-			break;
-	if(i >= s->count)
+	const ArcEntry_t* e = FileSet_FindEntry(s, name);
+	if(!e)
 		return ARC_ERR_NOT_FOUND;
-	e = &s->entries[i];
 
-	File_Ctor(&f);
-	if(!File_OpenRead(&f, s->name))
+	if(size == 0)
+		size = e->size;
+	if(size > e->size)
+		return ARC_ERR_OFFSET;
+	if(off + size > e->size)
+		return ARC_ERR_RANGE;
+	if(!dst)
+		return size; // a size query (the 1.588+ loaders pass no buffer for one)
+
+#ifdef __SWITCH__
+	uint64_t io0 = armGetSystemTick();
+	if(!s->fileLock)
+	{
+		Mutex* m = (Mutex*)BGI_Calloc(sizeof(Mutex));
+		mutexInit(m);
+		s->fileLock = m;
+	}
+	mutexLock((Mutex*)s->fileLock);
+#endif
+	if(!s->cachedOpen)
+	{
+		File_Ctor(&s->cachedFile);
+		if(File_OpenRead(&s->cachedFile, s->name))
+			s->cachedOpen = 1;
+	}
+	if(!s->cachedOpen)
 	{
 		r = ARC_ERR_OPEN;
 	}
 	else
 	{
-		if(size == 0)
-			size = e->size;
-		if(size > e->size)
-		{
-			r = ARC_ERR_OFFSET;
-		}
-		else if(off + size > e->size)
-		{
-			r = ARC_ERR_RANGE;
-		}
-		else if(!dst)
-		{
-			r = size; // a size query (the 1.588+ loaders pass no buffer for one)
-		}
-		else
-		{
-			File_Seek(&f, s->dataBase + e->offset + off);
-			r = File_Read(&f, dst, size);
-		}
-		File_Close(&f);
+		File_Seek(&s->cachedFile, s->dataBase + e->offset + off);
+		r = File_Read(&s->cachedFile, dst, size);
 	}
-	File_Dtor(&f);
+#ifdef __SWITCH__
+	mutexUnlock((Mutex*)s->fileLock);
+	OsSwitch_PerfAddIoTicks(armGetSystemTick() - io0);
+#endif
 	return r;
 }
 
 // the stored size of the entry `name`, or ARC_ERR_NOT_FOUND
 static uint32_t FileSet_SizeOf(FileSet_t* s, const char* name)
 {
-	char buf[0x104];
-	int i;
-	strcpy(buf, name);
-	SjisStrLwr(buf);
-	for(i = 0; i < s->count; i++)
-		if(strcmp(s->entries[i].name, buf) == 0)
-			return s->entries[i].size;
-	return ARC_ERR_NOT_FOUND;
+	const ArcEntry_t* e = FileSet_FindEntry(s, name);
+	return e ? e->size : ARC_ERR_NOT_FOUND;
 }
 
 static FileSet_t* ArcMgr_NextNode(FileSet_t* s);
@@ -284,6 +344,7 @@ static uint32_t FileSet_Reset(FileSet_t* s, const char* path)
 	if(s->vt->matches(s, path))
 	{
 		s->loaded = 0;
+		FileSet_CloseCached(s);
 		BGI_Free(s->entries);
 		s->entries = NULL;
 		return 0;
@@ -313,27 +374,242 @@ static FileSet_t* ArcMgr_NextNode(FileSet_t* s)
 }
 
 // 1 when the archive `arc` has an entry `name`; 0 when it has not or cannot be opened
-int ArcMgr_Exists(FileSet_t* mgr, const char* arc, const char* name)
+#ifdef __SWITCH__
+extern int OsSwitch_RomfsLookup(const char* rel, char* outExact, size_t n);
+
+static int SwitchLooseRomfsPath(const char* name, char* outPath, size_t n)
+{
+	char exact[256];
+	if(!name || !name[0])
+		return 0;
+	if(OsSwitch_RomfsLookup(name, exact, sizeof(exact)))
+	{
+		snprintf(outPath, n, "romfs:/%s", exact);
+		return 1;
+	}
+	/* 强制纯小写直连 romfs:/ 兜底，绕过目录缓存遗漏 */
+	const char* base = name;
+	for(const char* p = name; *p; p++)
+	{
+		if(*p == '/' || *p == '\\' || *p == ':')
+			base = p + 1;
+	}
+	if(!base[0])
+		return 0;
+	char low[256];
+	size_t i = 0;
+	for(; base[i] && i < sizeof(low) - 1; i++)
+	{
+		unsigned char c = (unsigned char)base[i];
+		low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+	}
+	low[i] = '\0';
+	snprintf(outPath, n, "romfs:/%s", low);
+	FILE* fp = fopen(outPath, "rb");
+	if(fp)
+	{
+		fclose(fp);
+		return 1;
+	}
+	return 0;
+}
+
+static uint32_t SwitchLooseReadRange(const char* romfsPath, void* dst, uint32_t off, uint32_t size)
+{
+	FILE* fp = fopen(romfsPath, "rb");
+	if(!fp)
+		return ARC_ERR_NOT_FOUND;
+	fseek(fp, 0, SEEK_END);
+	long fsz = ftell(fp);
+	if(fsz < 0)
+	{
+		fclose(fp);
+		return ARC_ERR_NOT_FOUND;
+	}
+	if(dst && strstr(romfsPath, "prologue") != NULL)
+	{
+		static int s_scriptLog = 0;
+		if(s_scriptLog < 5)
+		{
+			FILE* lf = ((FILE*)0);
+			if(lf)
+			{
+				fprintf(lf, "[ScriptOpen] path=%s size=%ld\n", romfsPath, fsz);
+				fflush(lf);
+				fclose(lf);
+			}
+			s_scriptLog++;
+		}
+	}
+	uint32_t total = (uint32_t)fsz;
+	if(!dst)
+	{
+		fclose(fp);
+		return total;
+	}
+	if(off > total)
+	{
+		fclose(fp);
+		return ARC_ERR_OFFSET;
+	}
+	uint32_t toRead = (size == 0) ? (total - off) : size;
+	if(off + toRead > total)
+	{
+		fclose(fp);
+		return ARC_ERR_RANGE;
+	}
+	fseek(fp, (long)off, SEEK_SET);
+	size_t got = fread(dst, 1, toRead, fp);
+	fclose(fp);
+	return (uint32_t)got;
+}
+#endif
+
+static int Path_DirName(char* dst, const char* path);
+static int Path_BaseName(char* dst, const char* path);
+
+static int ArcMgr_TryFallbackXxx(FileSet_t* mgr, const char* arc)
+{
+	char base[0x104], dir[0x104], pat[0x208];
+	char* x;
+	if(!mgr || !arc)
+		return 0;
+	if(!Path_BaseName(base, arc))
+		strcpy(base, arc);
+	SjisStrLwr(base);
+	x = strstr(base, "xxx");
+	if(!x)
+		return 0;
+
+	if(Path_DirName(dir, arc) && dir[0])
+		snprintf(pat, sizeof(pat), "%s\\%s", dir, base);
+	else
+		snprintf(pat, sizeof(pat), "%s", base);
+	for(char* p = strstr(pat, "xxx"); p; p = strstr(p + 3, "xxx"))
+		p[0] = p[1] = p[2] = '?';
+
+	int max = 128;
+	char** names = (char**)BGI_Alloc((size_t)(max + 1) * sizeof(char*));
+	for(int i = 0; i < max; i++)
+		names[i] = (char*)BGI_Alloc(0x104);
+	names[max] = NULL;
+
+	int found = FindFiles(names, pat, 0, NULL, max);
+	int ok = 0;
+	if(found > 0)
+	{
+		if(found > max)
+			found = max;
+		for(int i = 0; i < found; i++)
+		{
+			for(int j = i + 1; j < found; j++)
+			{
+				if(strcmp(names[i], names[j]) > 0)
+				{
+					char* tmp = names[i];
+					names[i] = names[j];
+					names[j] = tmp;
+				}
+			}
+		}
+		names[found] = NULL;
+		ok = Sys_RegisterFilelist(base, names);
+		if(!ok)
+		{
+			/* FileSetList already exists: merge any missing members into it */
+			for(FileSet_t* cur = mgr; cur; cur = cur->next)
+			{
+				if(cur->list && strcmp(cur->name, base) == 0)
+				{
+					int oldCnt = cur->listCount;
+					char** merged = (char**)BGI_Alloc((size_t)(oldCnt + found) * sizeof(char*));
+					memcpy(merged, cur->list, (size_t)oldCnt * sizeof(char*));
+					int newCnt = oldCnt;
+					for(int i = 0; i < found; i++)
+					{
+						char low[0x104];
+						strcpy(low, names[i]);
+						SjisStrLwr(low);
+						int dup = 0;
+						for(int k = 0; k < newCnt; k++)
+						{
+							if(strcmp(merged[k], low) == 0)
+							{
+								dup = 1;
+								break;
+							}
+						}
+						if(!dup)
+						{
+							merged[newCnt++] = BGI_Strdup(low);
+							ok = 1;
+						}
+					}
+					if(ok)
+					{
+						BGI_Free(cur->list);
+						cur->list = merged;
+						cur->listCount = newCnt;
+					}
+					else
+					{
+						BGI_Free(merged);
+					}
+					break;
+				}
+			}
+		}
+	}
+	for(int i = 0; i < max; i++)
+		BGI_Free(names[i]);
+	BGI_Free(names);
+	return ok;
+}
+
+static int ArcMgr_ExistsInner(FileSet_t* mgr, const char* arc, const char* name)
 {
 	FileSet_t* n;
 	if(mgr->vt->matches(mgr, arc))
 		return mgr->vt->contains(mgr, name);
 	n = ArcMgr_NextNode(mgr);
-	return n ? ArcMgr_Exists(n, arc, name) : 0;
+	return n ? ArcMgr_ExistsInner(n, arc, name) : 0;
+}
+
+int ArcMgr_Exists(FileSet_t* mgr, const char* arc, const char* name)
+{
+#ifdef __SWITCH__
+	char loose[300];
+	if(SwitchLooseRomfsPath(name, loose, sizeof(loose)))
+		return 1;
+#endif
+	if(ArcMgr_ExistsInner(mgr, arc, name))
+		return 1;
+	if(ArcMgr_TryFallbackXxx(mgr, arc))
+		return ArcMgr_ExistsInner(mgr, arc, name);
+	return 0;
 }
 
 /* copy the lower-cased path of the archive file that holds `name` to dst
  * (for a list archive that is the member, not the list name); 1 when found.
  * With dst == NULL only the existence check is made. */
-int ArcMgr_ArcNameFor(FileSet_t* mgr, char* dst, const char* arc, const char* name)
+static int ArcMgr_ArcNameForInner(FileSet_t* mgr, char* dst, const char* arc, const char* name)
 {
 	FileSet_t* n;
-	if(!dst)
-		return ArcMgr_Exists(mgr, arc, name);
 	if(mgr->vt->matches(mgr, arc))
 		return mgr->vt->arcNameFor(mgr, dst, name);
 	n = ArcMgr_NextNode(mgr);
-	return n ? ArcMgr_ArcNameFor(n, dst, arc, name) : 0;
+	return n ? ArcMgr_ArcNameForInner(n, dst, arc, name) : 0;
+}
+
+int ArcMgr_ArcNameFor(FileSet_t* mgr, char* dst, const char* arc, const char* name)
+{
+	if(!dst)
+		return ArcMgr_Exists(mgr, arc, name);
+	if(ArcMgr_ArcNameForInner(mgr, dst, arc, name))
+		return 1;
+	if(ArcMgr_TryFallbackXxx(mgr, arc))
+		return ArcMgr_ArcNameForInner(mgr, dst, arc, name);
+	return 0;
 }
 
 // read the whole entry; see ArcMgr_ReadRange for the result
@@ -346,24 +622,50 @@ uint32_t ArcMgr_Read(FileSet_t* mgr, void* dst, const char* arc, const char* nam
  * entry; dst NULL: only report the size).  Returns the bytes read or one
  * of the ARC_ERR_* codes of FileSet_ReadRange; ARC_ERR_OPEN also when the
  * archive itself cannot be opened or is not an archive. */
-uint32_t ArcMgr_ReadRange(FileSet_t* mgr, void* dst, const char* arc, const char* name, uint32_t off, uint32_t size)
+static uint32_t ArcMgr_ReadRangeInner(FileSet_t* mgr, void* dst, const char* arc, const char* name, uint32_t off, uint32_t size)
 {
 	FileSet_t* n;
 	if(mgr->vt->matches(mgr, arc))
 		return mgr->vt->readRange(mgr, dst, name, off, size);
 	n = ArcMgr_NextNode(mgr);
-	return n ? ArcMgr_ReadRange(n, dst, arc, name, off, size) : ARC_ERR_OPEN;
+	return n ? ArcMgr_ReadRangeInner(n, dst, arc, name, off, size) : ARC_ERR_OPEN;
+}
+
+uint32_t ArcMgr_ReadRange(FileSet_t* mgr, void* dst, const char* arc, const char* name, uint32_t off, uint32_t size)
+{
+#ifdef __SWITCH__
+	char loose[300];
+	if(SwitchLooseRomfsPath(name, loose, sizeof(loose)))
+		return SwitchLooseReadRange(loose, dst, off, size);
+#endif
+	uint32_t r = ArcMgr_ReadRangeInner(mgr, dst, arc, name, off, size);
+	if((r == ARC_ERR_OPEN || r == ARC_ERR_NOT_FOUND) && ArcMgr_TryFallbackXxx(mgr, arc))
+		r = ArcMgr_ReadRangeInner(mgr, dst, arc, name, off, size);
+	return r;
 }
 
 /* the stored size of the entry; ARC_ERR_NOT_FOUND, or ARC_ERR_OPEN when the
  * archive cannot be opened */
-uint32_t ArcMgr_SizeOf(FileSet_t* mgr, const char* arc, const char* name)
+static uint32_t ArcMgr_SizeOfInner(FileSet_t* mgr, const char* arc, const char* name)
 {
 	FileSet_t* n;
 	if(mgr->vt->matches(mgr, arc))
 		return mgr->vt->sizeOf(mgr, name);
 	n = ArcMgr_NextNode(mgr);
-	return n ? ArcMgr_SizeOf(n, arc, name) : ARC_ERR_OPEN;
+	return n ? ArcMgr_SizeOfInner(n, arc, name) : ARC_ERR_OPEN;
+}
+
+uint32_t ArcMgr_SizeOf(FileSet_t* mgr, const char* arc, const char* name)
+{
+#ifdef __SWITCH__
+	char loose[300];
+	if(SwitchLooseRomfsPath(name, loose, sizeof(loose)))
+		return SwitchLooseReadRange(loose, NULL, 0, 0);
+#endif
+	uint32_t r = ArcMgr_SizeOfInner(mgr, arc, name);
+	if((r == ARC_ERR_OPEN || r == ARC_ERR_NOT_FOUND) && ArcMgr_TryFallbackXxx(mgr, arc))
+		r = ArcMgr_SizeOfInner(mgr, arc, name);
+	return r;
 }
 
 // "81 3C": see FileSet_Reset
@@ -456,9 +758,13 @@ int FileSetList_SetList(FileSet_t* s, char** names)
 // directory part of a path (without the separator); 0 when there is none
 static int Path_DirName(char* dst, const char* path)
 {
+	char* p1;
+	char* p2;
 	char* p;
 	strcpy(dst, path);
-	p = strrchr(dst, '\\');
+	p1 = strrchr(dst, '\\');
+	p2 = strrchr(dst, '/');
+	p = (p1 && p2) ? (p1 > p2 ? p1 : p2) : (p1 ? p1 : p2);
 	if(!p)
 		return 0;
 	*p = 0;
@@ -468,7 +774,9 @@ static int Path_DirName(char* dst, const char* path)
 // file-name part of a path; 0 when the path has no directory part
 static int Path_BaseName(char* dst, const char* path)
 {
-	const char* p = strrchr(path, '\\');
+	const char* p1 = strrchr(path, '\\');
+	const char* p2 = strrchr(path, '/');
+	const char* p = (p1 && p2) ? (p1 > p2 ? p1 : p2) : (p1 ? p1 : p2);
 	if(!p)
 		return 0;
 	strcpy(dst, p + 1);
@@ -654,18 +962,13 @@ static int FileCache_Remove(FileCache_t* c, CacheEntry_t* e)
 	return 1;
 }
 
-// the least recently used entry (by time stamp), NULL when empty
+// Hits and inserts move to the front. The tail remains the oldest
+// even across timer wrap or multiple loads in the same millisecond.
 static CacheEntry_t* FileCache_Oldest(FileCache_t* c)
 {
-	CacheEntry_t *best = NULL, *n;
-	uint32_t t = 0xffffffffu;
-	for(n = c->head; n; n = n->next)
-		if(n->time < t)
-		{
-			t = n->time;
-			best = n;
-		}
-	return best;
+    CacheEntry_t* p=c->head;
+    while(p && p->next) p=p->next;
+    return p;
 }
 
 // free every entry and the cache itself
@@ -682,15 +985,23 @@ void FileCache_Delete(FileCache_t* c)
 int FileCache_Add(FileCache_t* c, const char* arc, const char* name, const void* data, uint32_t size)
 {
 	CacheEntry_t* e;
-	if(size == 0 || size > c->half)
-		return 0;
-	while(c->used + size > c->capacity)
-		FileCache_Remove(c, FileCache_Oldest(c));
-	e = (CacheEntry_t*)BGI_Alloc(sizeof(CacheEntry_t));
-	e->arc = arc ? BGI_Strdup(arc) : NULL;
-	e->name = name ? BGI_Strdup(name) : NULL;
-	e->data = (uint8_t*)BGI_Alloc(size);
-	memcpy(e->data, data, size);
+	if(!data || !size || size>c->half) return 0;
+    // BGI_Alloc may evict and destroy this very cache on allocation
+    // failure. Caching is optional, so never enter its recovery path.
+    while(size>c->capacity-c->used)
+        if(!FileCache_Remove(c,FileCache_Oldest(c))) return 0;
+    e=calloc(1,sizeof(*e));
+    if(!e) return 0;
+    if(arc) e->arc=malloc(strlen(arc)+1);
+    if(name) e->name=malloc(strlen(name)+1);
+    e->data=malloc((size_t)size+16);
+    if((arc && !e->arc) || (name && !e->name) || !e->data) {
+        free(e->arc);free(e->name);free(e->data);free(e);
+        return 0;
+    }
+    if(arc) strcpy(e->arc,arc);
+    if(name) strcpy(e->name,name);
+    memcpy(e->data, data, size);
 	e->size = size;
 	e->time = OS_TicksMs();
 	e->next = c->head;
@@ -724,7 +1035,7 @@ int FileCache_Lookup(FileCache_t* c, void* dst, uint32_t* size, const char* arc,
 	}
 	if(!e)
 		return 0;
-	memcpy(dst, e->data, e->size);
+	if(dst) memcpy(dst, e->data, e->size);
 	*size = e->size;
 	*link = e->next;
 	e->next = c->head;

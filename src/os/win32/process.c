@@ -21,12 +21,15 @@
 HINSTANCE gWin32Instance;  // the module handle WinMain received
 static int gCoInitialised; // CoInitialize succeeded in OS_Init: CoUninitialize at shutdown
 
+static uint32_t Win32_GbkCodePoint(uint16_t gbk); // defined below; OS_Init hands it to OsCommon_GbkLookup
+
 // the module handle when WinMain did not set it, and COM for the shell and DirectShow calls; always 1
 int OS_Init(void)
 {
 	if(!gWin32Instance)
 		gWin32Instance = GetModuleHandleW(NULL);
 	gCoInitialised = SUCCEEDED(CoInitialize(NULL)); // WinMain initialises COM for the whole run
+	OsCommon_GbkLookup = Win32_GbkCodePoint;        // the GBK table of the Chinese-patched games (code page 936)
 	return 1;
 }
 
@@ -62,6 +65,21 @@ size_t OS_Utf8ToSjis(const char* utf8, char* out, size_t n)
 	return (size_t)len - 1;
 }
 
+// the code page 936 table for one two-byte code (the GBK of the Chinese-patched games); U+FFFD when it is not a valid character
+static uint32_t Win32_GbkCodePoint(uint16_t gbk)
+{
+	char in[2] = {(char)(gbk >> 8), (char)gbk};
+	WCHAR wide[4];
+	int wn = MultiByteToWideChar(WIN32_CP_GBK, MB_ERR_INVALID_CHARS, in, 2, wide, (int)BGI_COUNTOF(wide));
+	return wn == 1 ? wide[0] : 0xfffd;
+}
+
+// the Unicode scalar of a two-byte GBK code; U+FFFD when unmapped
+uint32_t OS_GbkToCodePoint(uint16_t gbk)
+{
+	return Win32_GbkCodePoint(gbk);
+}
+
 // the code page 932 table for one two-byte code (lead byte in the high half); U+FFFD when it is not a valid character
 uint32_t OS_SjisToCodePoint(uint16_t sjis)
 {
@@ -77,7 +95,7 @@ uint32_t OS_SjisToCodePoint(uint16_t sjis)
 size_t OS_SjisToUtf8(const char* sjis, char* out, size_t n)
 {
 	WCHAR wide[0x400];
-	int wn = MultiByteToWideChar(WIN32_CP_SJIS, 0, sjis, -1, wide, (int)BGI_COUNTOF(wide));
+	int wn = MultiByteToWideChar(gOsTextGbk ? WIN32_CP_GBK : WIN32_CP_SJIS, 0, sjis, -1, wide, (int)BGI_COUNTOF(wide));
 	int len;
 	if(wn <= 0)
 	{

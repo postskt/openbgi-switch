@@ -19,6 +19,7 @@
 #include "bgi/edit.h"
 #include "bgi/engine.h"
 #include "bgi/gfx.h"
+#include "bgi/input.h"
 #include "bgi/sys.h"
 #include "bgi/os.h"
 
@@ -288,17 +289,28 @@ void Present_Dirty(void)
 int PresentFrame(void)
 {
 	uint32_t now;
+#ifdef __SWITCH__
+	static uint32_t s_lastSkipPresentMs = 0;
+#endif
 	if(!gPresentPending || !gDisplayEnabled || !gPresentAllowed)
 		return -1;
 	now = GetTicks();
 	if(gNextPresentTime > now)
 		return -1;
+#ifdef __SWITCH__
+	/* Fast-forward throttle: during active skip, keep pending flags and render at ~10 fps */
+	if(Input_IsSkippingNow() && s_lastSkipPresentMs != 0 && (now - s_lastSkipPresentMs) < 100u)
+		return -1;
+#endif
 	if(gPresentPendingFull)
 		Present_Full();
 	else
 		Present_Dirty();
 	gFrameCount++;
 	gPresentPending = 0;
+#ifdef __SWITCH__
+	s_lastSkipPresentMs = now;
+#endif
 	gNextPresentTime += ((now - gNextPresentTime) / gFrameInterval + 1) * gFrameInterval;
 	return 0;
 }
@@ -327,6 +339,13 @@ void Display_FrameIdle(int presented)
 {
 	if(presented > 0)
 		return;
+#ifdef __SWITCH__
+	if(Input_IsSkippingNow())
+	{
+		OS_IdleSleep();
+		return;
+	}
+#endif
 	if(presented < 0 && gIdleSleepMs != 0)
 	{
 		OS_IdleSleepMs(gIdleSleepMs);

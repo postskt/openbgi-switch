@@ -37,6 +37,7 @@ int32_t gGlyphCount;
 int32_t gGlyphCellW;
 int32_t gTextItemCount;
 Bmp_t* gTextItems;
+int gTextCursorSet; // 1 once the script set the cursor pictures ("90 98"), even as none
 int32_t gCursorInterval;
 int32_t gCharInterval;
 int32_t gScrollSteps;

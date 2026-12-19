@@ -494,10 +494,16 @@ static int Opcode_Ext0_DialogInput2Ex(Thread_t* t) // B0 87 (1.573 on): layout, 
  * pushed, so the game keeps its language. */
 static int Opcode_Ext0_DialogSelect(Thread_t* t) // B0 8C (1.616 on): out, size, caption, items → chosen
 {
-	PopPtr(t); // items
+	const char* items = (const char*)PopPtr(t);
 	PopPtr(t); // caption
-	Thread_Pop(t);
-	PopPtr(t);
+	uint32_t size = Thread_Pop(t);
+	char* out = (char*)PopPtr(t);
+	if(items && out && size > sizeof("Simplified Chinese") && strstr(items, "Simplified Chinese"))
+	{
+		snprintf(out, size, "%s", "Simplified Chinese");
+		Thread_Push(t, 1);
+		return 0;
+	}
 	Thread_Push(t, 0);
 	return 0;
 }
@@ -639,6 +645,13 @@ static int Opcode_Ext0_FontExistsEx(Thread_t* t) // B0 C6 (1.547 on): out, face 
 }
 
 // register the handlers of the family (Vm_FillTable picks those of the selected engine profile)
+/* 1.670 B0 83 (ext0.0x83): 弹 1 压 0 */
+static int Opcode_Ext0_Stub83_1670(Thread_t* t)
+{
+	PopPtr(t);
+	return 0;
+}
+
 void Vm_OptableB0Init(void)
 {
 	static const OpEntry_t ops[] = {
@@ -682,6 +695,7 @@ void Vm_OptableB0Init(void)
 		{0x80, Opcode_Ext0_MsgBoxNotice, GEN_FIRST, GEN_LAST},
 		{0x81, Opcode_Ext0_MsgBoxYesNo, GEN_FIRST, GEN_LAST},
 		{0x82, Opcode_Ext0_MsgBoxConfirm, GEN_FIRST, GEN_LAST},
+		{0x83, Opcode_Ext0_Stub83_1670, GEN_1_670, GEN_1_670},
 		{0x84, Opcode_Ext0_DialogInput1, GEN_FIRST, GEN_LAST},
 		{0x85, Opcode_Ext0_DialogInput2, GEN_FIRST, GEN_LAST},
 		{0x87, Opcode_Ext0_DialogInput2Ex, GEN_1_573, GEN_LAST},

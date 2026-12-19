@@ -46,11 +46,18 @@ typedef struct DscNode
  * twice the number of internal nodes that were left over on the current
  * level.  Takes the engine lock while the global hash generator is in use.
  */
+static int DscCmpU32(const void* a, const void* b)
+{
+	uint32_t va = *(const uint32_t*)a;
+	uint32_t vb = *(const uint32_t*)b;
+	return (va > vb) - (va < vb);
+}
+
 static void DscBuildTree(DscNode_t* nodes, const uint8_t* src)
 {
 	uint32_t list[513];
 	uint32_t level[2][0x200];
-	uint32_t count = 0, i, j;
+	uint32_t count = 0, i;
 
 	EngineLock_Enter(); // the hash state is a global
 	BGI_HashSeed(((const DscHeader_t*)src)->key);
@@ -62,15 +69,8 @@ static void DscBuildTree(DscNode_t* nodes, const uint8_t* src)
 	}
 	list[count] = 0;
 
-	// bubble sort, ascending by (length, symbol), as in the original
-	for(i = 1; i < count; i++)
-		for(j = i; j < count; j++)
-			if(list[i - 1] > list[j])
-			{
-				uint32_t t = list[i - 1];
-				list[i - 1] = list[j];
-				list[j] = t;
-			}
+	if(count > 1)
+		qsort(list, count, sizeof(list[0]), DscCmpU32);
 
 	{
 		uint32_t depth = 0;          // code length of the current level
@@ -189,10 +189,20 @@ static uint32_t DscDecodeStream(uint8_t* dst, const uint8_t* src, const DscNode_
  * stream */
 uint32_t BGI_DscDecode(const void* src, void* dst)
 {
+#ifdef __SWITCH__
+	extern uint64_t OsSwitch_BootNowTick(void);
+	extern void OsSwitch_BootProfAddDsc(uint64_t dt);
+	extern void OsSwitch_CpuBoostPulse(void);
+	OsSwitch_CpuBoostPulse();
+	uint64_t t0 = OsSwitch_BootNowTick();
+#endif
 	DscNode_t* nodes = (DscNode_t*)BGI_Calloc(sizeof(DscNode_t) * DSC_MAX_NODES);
 	uint32_t n;
 	DscBuildTree(nodes, (const uint8_t*)src);
 	n = DscDecodeStream((uint8_t*)dst, (const uint8_t*)src, nodes);
 	BGI_Free(nodes);
+#ifdef __SWITCH__
+	OsSwitch_BootProfAddDsc(OsSwitch_BootNowTick() - t0);
+#endif
 	return n;
 }

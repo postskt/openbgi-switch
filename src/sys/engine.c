@@ -209,32 +209,105 @@ static void Engine_CreateCore(void)
  * timers, the window, memory, the initial display mode, the system area,
  * sound (not in launcher mode), then the engine profile and everything
  * that depends on it.  0 when start-up failed (an error box was shown). */
+#ifdef __SWITCH__
+static void EngineBootLog(const char* msg)
+{
+	FILE* fp = ((FILE*)0);
+	if(fp)
+	{
+		fprintf(fp, "%s\n", msg);
+		fflush(fp);
+		fclose(fp);
+	}
+}
+#else
+#define EngineBootLog(msg) ((void)0)
+#endif
+
 int Engine_Init(void)
 {
+	EngineBootLog("[Engine_Init] enter");
 	EngineLock_Init();
+	EngineBootLog("[Engine_Init] Engine_CreateCore");
 	Engine_CreateCore();
+	EngineBootLog("[Engine_Init] Timer_Begin / Idle_Init");
 	Timer_Begin();
 	Idle_Init();
+	EngineBootLog("[Engine_Init] MainWindow_Create");
 	if(!MainWindow_Create())
+	{
+		EngineBootLog("[Engine_Init] FAILED: MainWindow_Create returned 0");
 		return 0;
+	}
+	EngineBootLog("[Engine_Init] Mem_Init");
 	// the original loads the arrow and its resource cursor here; the OS layer's window has them
 	if(!Mem_Init())
+	{
+		EngineBootLog("[Engine_Init] FAILED: Mem_Init returned 0");
 		return 0;
+	}
+	EngineBootLog("[Engine_Init] SetDisplayMode(2, 1, 0)");
 	SetDisplayMode(2, 1, 0); // the initial mode: size index 2 (800x600), 32-bit pixels, windowed
+	EngineBootLog("[Engine_Init] SysArea_Init");
 	SysArea_Init();
+	EngineBootLog("[Engine_Init] Sound_Init");
 	if(!gLauncherMode && !Sound_Init())
+	{
+		EngineBootLog("[Engine_Init] FAILED: Sound_Init returned 0");
 		return 0;
+	}
+	EngineBootLog("[Engine_Init] DynMem_Init");
 	DynMem_Init();
+	EngineBootLog("[Engine_Init] Engine_DetectVersion");
 	Engine_DetectVersion();
+#ifdef __SWITCH__
+	{
+		extern void OsSwitch_SetGameSavesDir(const char* sub);
+		extern void OsSwitch_BootLog(const char* msg);
+		char logBuf[256];
+		if(strcmp(Engine_ProductName(), "YoakemaeyoriRuriirona") == 0)
+            OsSwitch_SetGameSavesDir("openbgi/saves");
+        else if(strcmp(Engine_ProductName(), "NoSurfaceMoonMYST") == 0)
+            OsSwitch_SetGameSavesDir("matsuyoi/saves");
+        else if(strcmp(Engine_ProductName(), "AmairoChocolate2ML") == 0)
+			OsSwitch_SetGameSavesDir("amairo_chocolate_2");
+		else if(strcmp(Engine_ProductName(), "AmairoChocolate3") == 0)
+			OsSwitch_SetGameSavesDir("amairo_chocolate_3");
+		else if(strcmp(Engine_ProductName(), "Saclet") == 0)
+			OsSwitch_SetGameSavesDir("sakura_scarlet");
+		else if(strcmp(Engine_ProductName(), "HarukaAonoHanayomeniCN") == 0)
+			OsSwitch_SetGameSavesDir("haruka_ao_no_hanayome");
+		else if(strcmp(Engine_ProductName(), "TriplePairing") == 0 || strcmp(Engine_ProductName(), "TriplePairingCN") == 0)
+			OsSwitch_SetGameSavesDir("triple_pairing_cn");
+		else if(strcmp(Engine_ProductName(), "HoukagoCinderella2") == 0)
+			OsSwitch_SetGameSavesDir("houkago_cinderella_2");
+		else if(strcmp(Engine_ProductName(), "RyouudegaOretanodeHnaOsewawoSareruHanashi") == 0)
+			OsSwitch_SetGameSavesDir("udeori");
+		else if(strcmp(Engine_ProductName(), "FriendToLoverHD") == 0)
+			OsSwitch_SetGameSavesDir("frelove/saves");
+		else if(strcmp(Engine_ProductName(), "OneNightAfter") == 0)
+			OsSwitch_SetGameSavesDir("onenightafter");
+		snprintf(logBuf, sizeof(logBuf), "[4/6] Archive mount & games.json profile match (profile=%s, product=%s)",
+			gEngine ? gEngine->name : "unknown", Engine_ProductName());
+		OsSwitch_BootLog(logBuf);
+	}
+#endif
+	EngineBootLog("[Engine_Init] Mem_SetSysAreaSize");
 	Mem_SetSysAreaSize();
+	EngineBootLog("[Engine_Init] Display_InitSizeTable");
 	Display_InitSizeTable(); // the generation's picture sizes (index 2 is 800x600 in all of them)
+	EngineBootLog("[Engine_Init] Vm_TablesInit");
 	Vm_TablesInit();         // (static data in the original)
+	EngineBootLog("[Engine_Init] UserOp_Init");
 	UserOp_Init();
+	EngineBootLog("[Engine_Init] Loader_Start");
 	Loader_Start();
+	EngineBootLog("[Engine_Init] Child_InitTable / Ptcl_InitGlobals / Blit_InitMmxTables");
 	Child_InitTable();
 	Ptcl_InitGlobals();
 	Blit_InitMmxTables();
 	gEngineUp = 1;
+	EngineBootLog("[Engine_Init] done -> return 1");
 	return 1;
 }
 
@@ -493,6 +566,20 @@ static void Engine_DetectVersion(void)
 	}
 }
 
+/* The "options" of the games.json entry that matched the running game,
+ * applied as if given on the command line.  The launcher path did this
+ * already (Engine_ChooseGame); the direct boot of a game directory gets
+ * it here, which is how a port without a command line ("--no-disc-check"
+ * of the games that want it) receives its options. */
+void Engine_ApplyOptions(const char* opts)
+{
+	char buf[0x100];
+	if(!opts || !*opts)
+		return;
+	snprintf(buf, sizeof buf, "%s", opts);
+	Engine_ParseOptions(buf);
+}
+
 /* Started outside a game directory - no boot path given and neither
  * system.arc nor ipl._bp where the engine runs: ask which game to run.
  * The chosen directory becomes the game directory, the profile and the
@@ -577,12 +664,18 @@ int Engine_Main(const char* cmdLine)
 		fprintf(stderr, "bgi: %d entr%s written to %s\n", n, n == 1 ? "y" : "ies", gOptOut);
 		return 0;
 	}
+	EngineBootLog("[Engine_Main] Boot_ParseCmdLine");
 	Boot_ParseCmdLine(cmd);
+	EngineBootLog("[Engine_Main] Engine_LoadGames");
 	Engine_LoadGames();
 	{
 		int r = Engine_ChooseGame();
 		if(r <= 0)
+		{
+			EngineBootLog(r < 0 ? "[Engine_Main] Engine_ChooseGame < 0" : "[Engine_Main] Engine_ChooseGame == 0");
 			return r < 0 ? 1 : 0;
+		}
+		EngineBootLog("[Engine_Main] Engine_ChooseGame > 0");
 	}
 	if(!gNoMutex)
 	{
@@ -600,7 +693,7 @@ int Engine_Main(const char* cmdLine)
 			return 0;
 		}
 	}
-#if !defined(BGI_WASM) // no CPUID on a page: the processor checks are skipped there
+#if !defined(BGI_WASM) && !defined(BGI_SWITCH) // no CPUID on a page or Switch: the processor checks are skipped there
 	if(!Cpu_Detect())
 	{
 		OS_MessageBox(MSG_CPU_UNSUPPORTED, "Error!!", OS_MB_ICONHAND | OS_MB_SYSTEMMODAL);
@@ -614,19 +707,28 @@ int Engine_Main(const char* cmdLine)
 #endif
 	if(!gLauncherMode && !DSound8_IsAvailable())
 	{
+		EngineBootLog("[Engine_Main] DSound8_IsAvailable failed");
 		OS_MessageBox(MSG_NO_DIRECTX, "Error!!", OS_MB_ICONHAND | OS_MB_SYSTEMMODAL);
 		return 0;
 	}
+	EngineBootLog("[Engine_Main] Drives_Scan");
 	Drives_Scan();
 	Mouse_ProbeSwap();
 	Dbg_Init();
 	if(gOptDebug)
 		Dbg_RequestOpen(gOptDebug == 2);
+	EngineBootLog("[Engine_Main] calling Engine_Init");
 	if(Engine_Init())
 	{
+		EngineBootLog("[Engine_Main] Engine_Init ok, calling VmMain");
 		OS_ImeStatus(0); // no input method while the game runs (ImmAssociateContext / IMC_CLOSESTATUSWINDOW)
 		VmMain();
+		EngineBootLog("[Engine_Main] VmMain returned");
 		OS_ImeStatus(1);
+	}
+	else
+	{
+		EngineBootLog("[Engine_Main] Engine_Init failed");
 	}
 	Dbg_Shutdown();
 	Engine_Shutdown();

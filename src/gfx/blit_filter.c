@@ -214,6 +214,35 @@ void Blit_AddColour(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level)
 	}
 }
 
+// mode 5: s -sat (colour * level >> 8) per colour byte
+void Blit_SubColour(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level)
+{
+	int y, x, i;
+	int sub[3];
+	if(src->mode < PM_RGB32 || src->mode > PM_ARGB32 || dst->mode != src->mode)
+		return;
+	for(i = 0; i < 3; i++)
+		sub[i] = (int)(((colour >> (8 * i)) & 0xff) * (unsigned)level) >> 8;
+	for(y = 0; y < src->h; y++)
+	{
+		const uint32_t* s = (const uint32_t*)ROW(src, y);
+		uint32_t* d = (uint32_t*)ROW(dst, y);
+		for(x = 0; x < src->w; x++)
+		{
+			uint32_t sv = s[x];
+			int out = (int)(sv & 0xff000000u);
+			for(i = 0; i < 3; i++)
+			{
+				int v = (int)((sv >> (8 * i)) & 0xff) - sub[i];
+				if(v < 0)
+					v = 0;
+				out |= v << (8 * i);
+			}
+			d[x] = (uint32_t)out;
+		}
+	}
+}
+
 // ---- gray conversions --------------------------------------------------------------------------
 
 /* "92 18": gray = (R*77 + G*151 + B*28) >> 8, times alpha / 256 for

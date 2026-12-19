@@ -200,6 +200,7 @@ typedef struct Bg8
 	uint32_t* table;     // the ring table, rings * 4 dwords, refilled on every setLevel
 	int32_t rippleNo;    // the ripple definition ("92 00" / "92 01") in the bitmap manager
 	int32_t selector;    // the phase selector of the definition (setParam 0x100)
+	int32_t ox, oy;      // source bitmap offset (setPos / getPos, kept separate from DispObj pos)
 } Bg8_t;
 void Bg8_Ctor(Bg8_t* b);
 void Bg8_Dtor(Bg8_t* b);

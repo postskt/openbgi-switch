@@ -1,7 +1,7 @@
 # OpenBGI · BGI（Ethornell）引擎 Nintendo Switch 移植（Nintendo Switch Port）
 
 [![Build Nintendo Switch Homebrew](https://github.com/postskt/openbgi-switch/actions/workflows/switch_build.yml/badge.svg)](https://github.com/postskt/openbgi-switch/actions/workflows/switch_build.yml)
-[![Download latest](https://img.shields.io/badge/⬇️_下载最新版_v0.1.0-e60012?logo=nintendo3ds&logoColor=white)](https://github.com/postskt/openbgi-switch/releases/latest)
+[![Download latest](https://img.shields.io/badge/⬇️_下载最新版_v0.2.0-e60012?logo=nintendo3ds&logoColor=white)](https://github.com/postskt/openbgi-switch/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL--2.0-blue)](LICENSE)
 
 ## ⬇️ 一键下载 | One-click Download
@@ -11,8 +11,14 @@
 | [`bgi.nro`](https://github.com/postskt/openbgi-switch/releases/latest/download/bgi.nro) | 放入 SD 卡（如 `sdmc:/switch/openbgi/`），homebrew 菜单直接运行 |
 | [`bgi.nso`](https://github.com/postskt/openbgi-switch/releases/latest/download/bgi.nso) | NSP 打包用 ExeFS `main`（配合 `bgi.nacp`） |
 
-> 产物由 devkitA64 CI 从 main 分支自动构建。**本项目不分发任何游戏资源**，请使用合法拥有的 BGI 引擎游戏数据。
+> 正式版下载见 [Releases](https://github.com/postskt/openbgi-switch/releases)，开发构建见 GitHub Actions。**本项目不分发任何游戏资源**，请使用合法拥有的 BGI 引擎游戏数据。
 
+
+## v0.2.0 更新
+
+- 支持 MPEG-1 PS 视频和 MP2 音频播放，使用 [PL_MPEG](https://github.com/phoboslab/pl_mpeg)（MIT）。其他视频编码仍可能无法播放。
+- 优化 1080p 画面提交、透明立绘缩放和 CBG 图像解码。重复使用的大型 CBG3 图层额外缓存上限为 32 MiB。
+- 兼容性和性能数据见[测试说明](docs/switch-v0.2.0.md)。不包含游戏资源。
 
 本项目为 **OpenBGI**（BGI / Ethornell Galgame 视觉小说引擎 C99 开源重实现）的 **Nintendo Switch 平台原生移植版**。
 

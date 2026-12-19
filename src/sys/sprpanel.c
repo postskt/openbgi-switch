@@ -294,6 +294,23 @@ uint32_t SpritePanel_Paint(Window_t* w, const SpriteDesc_t* d)
 				}
 			}
 			status = 0;
+			{
+				static int s_ppLog = 0;
+				if(!s_ppLog && d->groupCount > 0)
+				{
+					extern void OsSwitch_BootLog(const char* msg);
+					char lbuf[192];
+					const SpriteGroup_t* g0 = &DGROUPS(d)[0];
+					const SpriteButton_t* b0 = (g0->count > 0) ? SBUTTONS(g0) : NULL;
+					if(b0 && (b0->bmpNormal > 0 || b0->shown != 0))
+					{
+						snprintf(lbuf, sizeof(lbuf), "[PanelPaint] gc=%d total=%d b0=%d sh0=%d xy=(%d,%d)",
+							d->groupCount, total, b0->bmpNormal, b0->shown, b0->x, b0->y);
+						OsSwitch_BootLog(lbuf);
+						s_ppLog = 1;
+					}
+				}
+			}
 		}
 	}
 	w->obj.vt->invalidate(&w->obj);
@@ -347,6 +364,7 @@ uint32_t SpritePanel_Start(ButtonPanel_t* p, const SpriteDesc_t* d)
 		if(!ok)
 		{
 			BGI_Free(p->grid);
+			p->grid = NULL;
 			status = 0x80000002;
 			goto done;
 		}
@@ -394,12 +412,33 @@ uint32_t SpritePanel_Start(ButtonPanel_t* p, const SpriteDesc_t* d)
 		sp->states[g] = st;
 		for(i = 0; i < sg->count; i++, k++, info++)
 		{
-			Bmp_t bmp;
+			Bmp_t bmp, navBmp;
 			Rect_t r;
 			int no = SpriteStartBitmap(&sb[i], i, dg->selected);
 			int ok;
+			int32_t winPos[2] = {0, 0};
+			int candBmps[5] = {sb[i].bmpFocus, sb[i].bmpNormal, sb[i].bmpSelected, sb[i].bmpSelFocus, sb[i].hitMaskBmp};
 			memset(&st[i], 0, sizeof st[i]);
 			ob[i] = sb[i];
+			info->hasNavRect = 0;
+			info->navL = info->navT = info->navR = info->navB = 0;
+			p->win->obj.vt->getPos(&p->win->obj, winPos);
+			if(sb[i].enabled)
+			{
+				for(int bi = 0; bi < 5; bi++)
+				{
+					if(candBmps[bi] >= 0 && BmpMgr_GetInfo(gPanelBmpMgr, &navBmp, candBmps[bi]) &&
+					   navBmp.w > 0 && navBmp.h > 0 && !(navBmp.w >= 1200 && navBmp.h >= 680))
+					{
+						info->hasNavRect = 1;
+						info->navL = winPos[0] + sb[i].x;
+						info->navT = winPos[1] + sb[i].y;
+						info->navR = info->navL + navBmp.w - 1;
+						info->navB = info->navT + navBmp.h - 1;
+						break;
+					}
+				}
+			}
 			// before 1.588 a button is drawn when it is enabled or shown, from 1.588 on SpriteIsDrawn decides
 			ok = (gEngine->gen >= GEN_1_588 ? SpriteIsDrawn(&sb[i]) : (sb[i].enabled || sb[i].shown)) &&
 				BmpMgr_GetInfo(gPanelBmpMgr, &bmp, no);

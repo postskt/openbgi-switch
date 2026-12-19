@@ -54,7 +54,7 @@ int Dump_Image(DumpCtx_t* c, const uint8_t* data, uint32_t size)
 		if(!ch->width || !ch->height || (bpp != 8 && bpp != 24 && bpp != 32) || (ch->version != 1 && ch->version != 2))
 			return 0;
 		decoded = (uint8_t*)BGI_Calloc((size_t)BGI_CbgOutSize(data) + 16);
-		if(BGI_CbgDecode(data, decoded) != 0)
+		if(BGI_CbgDecode(data, decoded, size) != 0)
 		{
 			Dump_Note(c, "the CompressedBG image does not decode: kept as it is");
 			c->problems++;

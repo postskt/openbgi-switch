@@ -40,6 +40,8 @@ extern char *gExitArg0, *gExitFile, *gExitArg2;
 void Boot_ParseCmdLine(const char* cmdLine);
 // the games.json in use (read at start-up; the launcher writes its records back to it)
 const char* Engine_GamesJsonPath(void);
+// apply the matched entry's "options" as if given on the command line (the direct boot of a game directory)
+void Engine_ApplyOptions(const char* opts);
 /* The game chooser (src/sys/launcher.c): the dialog of OS_LauncherDialog
  * over the games table.  On Launch the chosen directory is the game
  * directory (OS_SetGameDir), the game is recorded in `gamesPath`, and the

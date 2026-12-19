@@ -55,7 +55,20 @@ static int FontNames_Add(const char* name)
 	return n->no;
 }
 
-// register the two built-in faces as numbers 0 and 1 once
+// the two built-in faces, addressed as numbers 0 and 1 while no script has
+// registered a face of its own (the games' own registrations take the
+// numbers from 0, as in the original: Yubisaki Connection registers an
+// empty-named face first and addresses it as font 0)
+static const char* BuiltinFace(int no)
+{
+	if(no == 0)
+		return MSG_FONT_GOTHIC;
+	if(no == 1)
+		return MSG_FONT_MINCHO;
+	return NULL;
+}
+
+// register the built-in faces as numbers 0 and 1 once
 static void FontNames_Init(void)
 {
 	if(gFontNames)
@@ -194,6 +207,16 @@ int FontNames_AddFileFromArc(const char* arc, const char* file)
 }
 
 // the face name of font number `no`, NULL for an unknown number
+/* (debug) the registered face names, one per line */
+void FontNames_Dump(char* buf, size_t n)
+{
+	FontName_t* it;
+	FontNames_Init();
+	size_t used = 0;
+	for(it = gFontNames; it && used < n; it = it->next)
+		used += (size_t)snprintf(buf + used, n - used, "no=%d name='%s'\n", it->no, it->name ? it->name : "(null)");
+}
+
 const char* FontNameByNo(int no)
 {
 	FontName_t* n;
@@ -201,7 +224,10 @@ const char* FontNameByNo(int no)
 	for(n = gFontNames; n; n = n->next)
 		if(n->no == no)
 			return n->name;
-	return NULL;
+	// the walk can come up empty while a heap overflow elsewhere trashes the
+	// early nodes' numbers (Yubisaki Connection's boot: font 0 vanishes); the
+	// built-in faces are the safe answer for those numbers
+	return BuiltinFace(no);
 }
 
 /* Open font number `fontNo` at `size` pixels, `widthPct` percent width,

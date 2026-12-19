@@ -28,6 +28,7 @@
  * wheel up / down and 0xc1 .. 0xc4 for groups of keys (see GetKeyTrigger).
  */
 #include "bgi/input.h"
+#include "bgi/panel.h"
 #include "bgi/display.h"
 #include "bgi/error.h"
 #include "bgi/sys.h"
@@ -168,6 +169,19 @@ int Key_SetRepeatNew(int vk, int on)
  * used: a held key is recognised from the table. */
 int Input_OnKeyDown(int vk, int repeat)
 {
+	extern int g_traceAfterTitle;
+	if(g_traceAfterTitle && vk != 0x01)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		static int s_inKeyLogs = 0;
+		if(s_inKeyLogs < 60)
+		{
+			char lbuf[80];
+			snprintf(lbuf, sizeof(lbuf), "[InKey] vk=0x%X rep=%d", vk, repeat);
+			OsSwitch_BootLog(lbuf);
+			s_inKeyLogs++;
+		}
+	}
 	KeyRec_t* k;
 	int fresh;
 	BGI_UNUSED(repeat);
@@ -508,6 +522,24 @@ int Input_CheckSkip(void)
 	return 0;
 }
 
+int Input_IsSkippingNow(void)
+{
+	const uint32_t* k;
+	if(!gSkipKeyEnable)
+		return 0;
+	if(gSkipLatch)
+		return 1;
+	if(Window_IsActive() && gInputEnable && gSkipKeys[0])
+	{
+		for(k = gSkipKeys; *k; k++)
+		{
+			if(OS_KeyState((int)*k))
+				return 1;
+		}
+	}
+	return 0;
+}
+
 // -------------------------------------------------------------------------
 // layers
 // -------------------------------------------------------------------------
@@ -650,7 +682,18 @@ int MouseLayer_Hit(uint32_t key)
 	InputLayer_t* l;
 	int pos[2];
 	if(!gInputEnable)
+	{
+#ifdef BGI_INPUT_TRACE
+		// (debug) the input-disabled state swallowing the clicks
+		static int printed;
+		if(!printed)
+		{
+			printed = 1;
+			fprintf(stderr, "[MOUSE] gInputEnable=0: the clicks are being swallowed (80 10 never re-enabled)\n");
+		}
+#endif
 		return 0;
+	}
 	GetMouseClientPos(pos);
 	for(l = gMouseLayers; l; l = l->next)
 	{
@@ -774,5 +817,135 @@ int InputFocus_IsTop(uint32_t key)
 {
 	if(!gFocusList)
 		return 1;
+	{
+		// (debug) the focus stack state when a check fails
+		int top = (int)gFocusList->key;
+		if((int)key < top)
+			fprintf(stderr, "[FOCUS] key=%u is BELOW top=%u (input blocked)\n", key, top);
+	}
 	return key >= gFocusList->key;
+}
+
+/* Move cursor focus to the nearest interactive MouseLayer in direction (dx, dy).
+ * Returns 1 and writes target center to (outX, outY) if a valid button is found. */
+int Input_MoveFocusDir(int dx, int dy, int curX, int curY, int* outX, int* outY)
+{
+	InputLayer_t* l;
+	int bestScore = INT32_MAX;
+	int bestX = curX, bestY = curY;
+	int found = 0;
+
+	int fallbackScore = INT32_MAX;
+	int fbX = curX, fbY = curY;
+	int hasFallback = 0;
+	int curInside = 0;
+
+	if(!gInputEnable || (dx == 0 && dy == 0))
+		return 0;
+
+	if(Panel_MoveFocusDir(dx, dy, curX, curY, outX, outY))
+		return 1;
+
+	for(l = gMouseLayers; l; l = l->next)
+	{
+		int32_t left, top, right, bottom;
+		if(l->sprite)
+		{
+			Rect_t r;
+			if(!l->sprite->vt->isVisible(l->sprite))
+				continue;
+			l->sprite->vt->screenRect(l->sprite, &r);
+			left = r.l;
+			top = r.t;
+			right = r.r;
+			bottom = r.b;
+		}
+		else
+		{
+			left = l->l;
+			top = l->t;
+			right = l->r;
+			bottom = l->b;
+		}
+
+		/* Skip full-screen / invalid / degenerate layers */
+		if(left == INT32_MIN || right == INT32_MAX || right <= left || bottom <= top ||
+		   (right - left >= 1200 && bottom - top >= 680))
+			continue;
+
+		int cx = (left + right) / 2;
+		int cy = (top + bottom) / 2;
+
+		/* Skip the button the cursor is currently inside */
+		if(curX >= left && curX <= right && curY >= top && curY <= bottom)
+		{
+			curInside = 1;
+			continue;
+		}
+
+		int dist = abs(cx - curX) + abs(cy - curY);
+		if(dist < fallbackScore)
+		{
+			fallbackScore = dist;
+			fbX = cx;
+			fbY = cy;
+			hasFallback = 1;
+		}
+
+		int primary = 0, cross = 0;
+		if(dx < 0)
+		{
+			if(cx >= curX - 4) continue;
+			primary = curX - cx;
+			cross = abs(cy - curY);
+		}
+		else if(dx > 0)
+		{
+			if(cx <= curX + 4) continue;
+			primary = cx - curX;
+			cross = abs(cy - curY);
+		}
+		else if(dy < 0)
+		{
+			if(cy >= curY - 4) continue;
+			primary = curY - cy;
+			cross = abs(cx - curX);
+		}
+		else if(dy > 0)
+		{
+			if(cy <= curY + 4) continue;
+			primary = cy - curY;
+			cross = abs(cx - curX);
+		}
+
+		int score = primary + cross * 2;
+		if(score < bestScore)
+		{
+			bestScore = score;
+			bestX = cx;
+			bestY = cy;
+			found = 1;
+		}
+	}
+
+	if(found)
+	{
+		if(outX) *outX = bestX;
+		if(outY) *outY = bestY;
+		return 1;
+	}
+	/* 当前已在按钮内且按上/下方向已无目标按钮时，脱离焦点到左侧安全中性区 */
+	if(curInside && dy != 0)
+	{
+		if(outX) *outX = 16;
+		if(outY) *outY = 360;
+		return 1;
+	}
+	if(hasFallback)
+	{
+		if(outX) *outX = fbX;
+		if(outY) *outY = fbY;
+		return 1;
+	}
+	return 0;
 }

@@ -88,13 +88,72 @@ int Effector_AnyVisible(void)
  * snapshot back over it.  A vector or ripple map that was freed or
  * reloaded leaves the screen as it is (the snapshot has already been
  * taken). */
+static uint64_t HashBmpSample(const Bmp_t* b)
+{
+	uint64_t h = 14695981039346656037ULL;
+	int stepY = b->h > 64 ? (b->h / 32) : 1;
+	int stepX = b->w > 64 ? (b->w / 32) : 1;
+	for(int y = 0; y < b->h; y += stepY)
+	{
+		const uint32_t* row = (const uint32_t*)(b->pixels + (size_t)y * b->pitch);
+		for(int x = 0; x < b->w; x += stepX)
+		{
+			h ^= row[x];
+			h *= 1099511628211ULL;
+		}
+	}
+	return h;
+}
+
 static void Effector_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t minKey)
 {
 	Effector_t* e = (Effector_t*)o;
 	int level = DispObj_EffectiveLevel(o);
 	Bmp_t v1, v2, map;
+	static Bmp_t s_gradCache;
+	static int s_cacheValid = 0, s_cacheType = -1, s_cacheLevel = -1;
+	static uint64_t s_cacheHash = 0;
 	(void)local;
 	(void)minKey;
+	if(e->mode == 1)
+	{
+		if(level <= 0)
+			return;
+		if(dst->mode == PM_RGB32 || dst->mode == PM_ARGB32)
+		{
+			uint64_t h = HashBmpSample(dst);
+			if(s_cacheValid && s_gradCache.w == dst->w && s_gradCache.h == dst->h &&
+			   s_gradCache.mode == dst->mode && s_cacheType == e->gradType &&
+			   s_cacheLevel == level && s_cacheHash == h)
+			{
+				Bmp_BlitEffect(dst, &s_gradCache, 0x80, 0);
+				return;
+			}
+			if(!e->snap.pixels || e->snap.w != dst->w || e->snap.h != dst->h || e->snap.mode != dst->mode)
+			{
+				Effector_MatchScreenSize(e);
+				if(!e->snap.pixels || e->snap.w != dst->w || e->snap.h != dst->h || e->snap.mode != dst->mode)
+					return;
+			}
+			Bmp_BlitEffect(&e->snap, dst, 0x80, 0);
+			Blit_Gradient(dst, &e->snap, e->gradType, level);
+			if(s_gradCache.w != dst->w || s_gradCache.h != dst->h || s_gradCache.mode != dst->mode)
+			{
+				BGI_Free(s_gradCache.pixels);
+				memset(&s_gradCache, 0, sizeof s_gradCache);
+				Bmp_Alloc(&s_gradCache, dst->w, dst->h, dst->mode);
+			}
+			if(s_gradCache.pixels)
+			{
+				Bmp_BlitEffect(&s_gradCache, dst, 0x80, 0);
+				s_cacheType = e->gradType;
+				s_cacheLevel = level;
+				s_cacheHash = h;
+				s_cacheValid = 1;
+			}
+			return;
+		}
+	}
 	Bmp_BlitEffect(&e->snap, dst, 0x80, 0);
 	switch(e->mode)
 	{
@@ -111,6 +170,11 @@ static void Effector_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_
 		case 2:
 			if(!EffCurrent(&map, e->rippleMap, e->rippleMapGen))
 				return;
+			{
+				Rect_t r;
+				Rect_FromBmp(&r, &e->snap);
+				Bmp_Crop(&map, &r);
+			}
 			Blit_Ripple(dst, &e->snap, &e->snap, &map, e->ringTable);
 			break;
 		case 3:
@@ -156,11 +220,11 @@ int Effector_SetVector(Effector_t* e, int vec1, int vec2, int level, int amount,
 }
 
 /* "91 66", mode 1: the "gradient", a horizontal blur of width 2 * level + 1;
- * type 0 pads with black, 1 repeats the edge.  0 ok, 0x80000005 unknown
- * type. */
+ * type 0 pads with black, 1 repeats the edge, 2..5 extended modes (1.687).
+ * 0 ok, 0x80000005 unknown type. */
 int Effector_SetGradient(Effector_t* e, int type, int level, int prio)
 {
-	if((uint32_t)type > 1)
+	if((uint32_t)type > 5)
 		return (int)0x80000005;
 	Effector_FreeTable(e);
 	e->mode = 1;
@@ -184,7 +248,7 @@ int Effector_SetRipple(Effector_t* e, int map, int rings, int rippleNo, int leve
 	if(!BmpMgr_GetInfo(gDispBmpMgr, &info, map))
 		return (int)0x80000001;
 	Gfx_GetBackBmp(&back);
-	if(info.mode != 6 || info.w != back.w || info.h != back.h)
+	if(info.mode != 6 || info.w < back.w || info.h < back.h)
 		return (int)0x80000003;
 	if((uint32_t)rings == 0)
 		return (int)0x80000006;

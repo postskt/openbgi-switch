@@ -64,9 +64,20 @@ static inline uint32_t BGI_DscOutSize(const void* src)
  * to store what they rebuild the way the games store it. */
 uint8_t* BGI_DscEncode(const void* src, uint32_t n, uint32_t key, uint32_t* size);
 
-// ---- CompressedBG___ ---------------------------------------------------
+// ---- CompressedBG___ / CompressedBG_MT ---------------------------------
 
-#define CBG_MAGIC "CompressedBG___"
+#define CBG_MAGIC    "CompressedBG___"
+#define CBG_MT_MAGIC "CompressedBG_MT"
+
+typedef struct CbgMtHeader // file layout, 0x30 bytes + u32 offsets[nBlocks]
+{
+	char magic[16];
+	uint32_t width;       // +0x10 pixels
+	uint32_t height;      // +0x14 pixels
+	uint32_t stripHeight; // +0x18 rows per horizontal strip (e.g. 60)
+	uint32_t bpp;         // +0x1c bits per pixel: 8, 24 or 32
+	uint32_t reserved[4]; // +0x20..0x2f zero padding
+} CbgMtHeader_t;
 
 typedef struct CbgHeader // file layout, 0x30 bytes
 {
@@ -99,8 +110,10 @@ typedef struct RawImageHeader // 0x10 bytes
 	// pixel rows follow, width*height*(bpp/8) bytes, no row padding
 } RawImageHeader_t;
 
-// 1 when `data` starts with the CompressedBG magic (16 bytes are compared)
+// 1 when `data` starts with the CompressedBG___ or CompressedBG_MT magic (16 bytes are compared)
 int BGI_IsCbg(const void* data);
+int BGI_IsCbgMt(const void* data);
+void BGI_CbgGetInfo(const void* src, uint32_t* w, uint32_t* h, uint32_t* bpp);
 
 // ---- shared between cbg.c (version 1) and cbg2.c (version 2) ----
 
@@ -119,16 +132,17 @@ typedef struct CbgNode // a Huffman tree node
 void CbgDecrypt(uint8_t* buf, uint32_t len, uint32_t key);                    // buf[i] -= the hash generator's bytes
 int CbgCheck(const uint8_t* buf, uint32_t len, uint8_t sum, uint8_t xr);      // 1 when the sum / xor checks hold
 int CbgBuildTree(CbgNode_t* nodes, const uint32_t* weights, uint32_t leaves); // 2 * leaves - 1 nodes; the root, -1 when all weights are 0
-uint32_t Cbg2_Decode(const void* src, void* dst);                             // cbg2.c: the version 2 decoder (BGI_CbgDecode's codes)
+uint32_t Cbg2_Decode(const void* src, void* dst, uint32_t srcSize);                             // cbg2.c: the version 2 decoder (BGI_CbgDecode's codes)
 /* decode into dst (RawImageHeader + pixels); dst must hold
  * BGI_CbgOutSize(src) bytes.  Returns 0 on success, 0x80000003 if the magic
  * is wrong, 0x80000004 when the checksum of the weight table fails. */
-uint32_t BGI_CbgDecode(const void* src, void* dst);
+uint32_t BGI_CbgDecode(const void* src, void* dst, uint32_t srcSize);
 // the size of the decoded image: header plus tightly packed pixels
 static inline uint32_t BGI_CbgOutSize(const void* src)
 {
-	const CbgHeader_t* h = (const CbgHeader_t*)src;
-	return 0x10u + (uint32_t)h->width * h->height * ((h->bpp & 0xffffu) >> 3);
+	uint32_t w = 0, h = 0, bpp = 0;
+	BGI_CbgGetInfo(src, &w, &h, &bpp);
+	return 0x10u + w * h * ((bpp & 0xffffu) >> 3);
 }
 /* encode a decoded image (RawImageHeader + pixels) as a version 1
  * CompressedBG file (cbgenc.c; BGI_Free the result), `*size` bytes: the

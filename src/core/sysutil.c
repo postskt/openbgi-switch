@@ -16,9 +16,43 @@
 // malloc that never returns NULL: the process is aborted when memory runs out (n = 0 gives a 1-byte block)
 void* BGI_Alloc(size_t n)
 {
-	void* p = malloc(n ? n : 1);
+#ifdef __SWITCH__
+	if(n > 0x10000000u)
+	{
+		extern volatile uint32_t g_wdOp;
+		extern volatile uint32_t g_wdIp;
+		FILE* efp = fopen("sdmc:/bgi_oom.txt", "a");
+		if(efp)
+		{
+			fprintf(efp, "[HUGE_ALLOC] n=%lu op=0x%04X ip=0x%X ret0=%p\n",
+				(unsigned long)n, (unsigned)g_wdOp, (unsigned)g_wdIp, __builtin_return_address(0));
+			fflush(efp);
+			fclose(efp);
+		}
+	}
+#endif
+	void* p = malloc((n ? n : 1) + 16);
 	if(!p)
 	{
+#ifdef __SWITCH__
+		extern void Loader_FreeCache(void);
+		Loader_FreeCache();
+		p = malloc((n ? n : 1) + 16);
+		if(p)
+			return p;
+		{
+			extern volatile uint32_t g_wdOp;
+			extern volatile uint32_t g_wdIp;
+			FILE* efp = fopen("sdmc:/bgi_oom.txt", "a");
+			if(efp)
+			{
+				fprintf(efp, "[OOM] BGI_Alloc(%lu) failed op=0x%04X ip=0x%X ret0=%p\n",
+					(unsigned long)n, (unsigned)g_wdOp, (unsigned)g_wdIp, __builtin_return_address(0));
+				fflush(efp);
+				fclose(efp);
+			}
+		}
+#endif
 		fprintf(stderr, "bgi: out of memory (%lu bytes)\n", (unsigned long)n);
 		abort();
 	}

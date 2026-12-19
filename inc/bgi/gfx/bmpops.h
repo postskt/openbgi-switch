@@ -38,6 +38,8 @@ int BmpOp_LoadLocal(int slot, const char* path); // "92 1F": a BMP file of the f
 int BmpOp_DecodeBmp(int slot, const void* data);
 // the engine's own raw image (RawImageHeader) into a slot; 0 ok, 1 unsupported depth, 2 the manager refused
 int BmpOp_PutRaw(int slot, const void* data);
+int BmpOp_PutRawSized(int slot,uint8_t** data,uint32_t size,int own);
+int BmpOp_DecodeBmpSized(int slot,const void* data,uint32_t size);
 int RawImage_Unpack(void* dst, const void* src);    // unpack a raw image into dst (format 0 or 1); always 1
 void RawImage_Unfilter(void* dst, const void* src); // the delta-coded format 1 -> plain format 0
 

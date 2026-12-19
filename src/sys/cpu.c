@@ -40,12 +40,20 @@ int Cpu_HasFeature(int bit)
 
 int Cpu_HasCmov(void)
 {
+#if defined(BGI_SWITCH)
+	return 1;
+#else
 	return Cpu_HasFeature(15);
+#endif
 }
 
 int Cpu_HasMmx(void)
 {
+#if defined(BGI_SWITCH)
+	return 1;
+#else
 	return Cpu_HasFeature(23);
+#endif
 }
 
 int Cpu_HasSse(void)
@@ -212,6 +220,18 @@ static void Cpu_ExtendedCaches(uint32_t* l1, uint32_t* l2)
 int Cpu_Detect(void)
 {
 	SysInfo_t* s = &gSysInfo;
+#if defined(BGI_SWITCH)
+	s->vendor = 0;
+	s->family = 6;
+	s->model = 1;
+	s->stepping = 1;
+	s->brand = 0;
+	s->l1 = 0x20040020;
+	s->l2 = 0x40080800;
+	s->l3 = 0;
+	s->mhz = 1020;
+	return 1;
+#else
 	if(!Cpu_Identify(&s->vendor, &s->family, &s->model, &s->stepping, &s->brand))
 		return 0;
 	s->l1 = s->l2 = s->l3 = 0;
@@ -221,6 +241,7 @@ int Cpu_Detect(void)
 		Cpu_ExtendedCaches(&s->l1, &s->l2);
 	s->mhz = Cpu_MeasureMhz();
 	return 1;
+#endif
 }
 
 /* "81 0A" of 1.529 on: the processor brand string of CPUID leaves

@@ -109,7 +109,8 @@ static uint32_t SdcLzEncode(uint8_t* dst, const uint8_t* src, uint32_t size)
 
 		// longest match among the chain entries, newest first; a distance of
 		// 1 cannot be coded (the token stores distance - 2)
-		for(n = head->next; n != head; n = n->next)
+		int steps = 0;
+		for(n = head->next; n != head && steps < 16; n = n->next, steps++)
 		{
 			uint32_t dist = pos - n->pos;
 			uint32_t maxLen = remaining < SDC_MAX_LEN ? remaining : SDC_MAX_LEN;

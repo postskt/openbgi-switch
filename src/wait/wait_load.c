@@ -22,6 +22,7 @@
  * An archive name of "0" stands for "no archive" (a loose file).  These are
  * counted waits: the machine does not shut down while one is pending.
  */
+#include <stdlib.h>
 #include "bgi/wait.h"
 #include "bgi/waitobj.h"
 #include "bgi/error.h"
@@ -30,6 +31,7 @@
 #include "bgi/strutil.h"
 #include "bgi/gfx/bmpops.h"
 #include "bgi/gfx/bmseq.h"
+#include "bgi/version.h"
 
 typedef struct WaitLoader // 0x238 bytes
 {
@@ -72,6 +74,33 @@ typedef struct LoaderVtbl
  * either satisfy the read from the file cache (useCache, and the cache
  * exists) or queue it with the loader thread.  A NULL name is a script
  * error, which does not return. */
+#ifdef __SWITCH__
+static uint8_t* gLoadPoolBuf[1] = { NULL };
+static int gLoadPoolUsed[1] = { 0 };
+static uint8_t* LoadPool_Acquire(void)
+{
+	if(!gLoadPoolUsed[0])
+	{
+		if(!gLoadPoolBuf[0])
+			gLoadPoolBuf[0] = (uint8_t*)BGI_Alloc(0x2000000);
+		gLoadPoolUsed[0] = 1;
+		return gLoadPoolBuf[0];
+	}
+	return (uint8_t*)BGI_Alloc(0x2000000);
+}
+static void LoadPool_Release(uint8_t* p)
+{
+	if(!p)
+		return;
+	if(gLoadPoolBuf[0] == p)
+	{
+		gLoadPoolUsed[0] = 0;
+		return;
+	}
+	BGI_Free(p);
+}
+#endif
+
 static void WaitLoader_Ctor(WaitLoader_t* w, Thread_t* t, const char* arc, const char* name, int useCache)
 {
 	WaitCounted_Ctor(&w->w, t);
@@ -91,19 +120,38 @@ static void WaitLoader_Ctor(WaitLoader_t* w, Thread_t* t, const char* arc, const
 	strcpy(w->name, name);
 	SjisStrLwr(w->name);
 	w->useCache = useCache && gFileCache != NULL;
-	w->buf = (uint8_t*)BGI_Alloc(0x2000000);
-	if(w->useCache)
 	{
-		w->cacheHit = FileCache_Lookup(gFileCache, w->buf, &w->status, ARC_ARG(w), w->name) != 0;
-		if(w->cacheHit)
-			return;
+#ifdef __SWITCH__
+		uint8_t* poolBuf = LoadPool_Acquire();
+		w->buf = poolBuf;
+#else
+		uint8_t* poolBuf = (uint8_t*)BGI_Alloc(0x2000000);
+		w->buf = poolBuf;
+#endif
+		if(w->useCache)
+		{
+			w->cacheHit = FileCache_Lookup(gFileCache, w->buf, &w->status, ARC_ARG(w), w->name) != 0;
+			if(w->cacheHit)
+				return;
+		}
+		Loader_QueueFileCap(&w->status, (void**)&w->buf, 0x2000000u, ARC_ARG(w), w->name);
+#ifdef __SWITCH__
+		if(w->buf != poolBuf)
+			LoadPool_Release(poolBuf);
+#else
+		if(w->buf != poolBuf)
+			BGI_Free(poolBuf);
+#endif
 	}
-	Loader_QueueFile(&w->status, w->buf, ARC_ARG(w), w->name);
 }
 
 static void WaitLoader_Dtor(WaitLoader_t* w)
 {
+#ifdef __SWITCH__
+	LoadPool_Release(w->buf);
+#else
 	BGI_Free(w->buf);
+#endif
 	WaitCount_Dec();
 	WaitCounted_Dtor(&w->w);
 }
@@ -122,7 +170,7 @@ static int WaitLoader_Poll(Wait_t* base)
 		return 0;
 	if(w->status == 0xffffffffu)
 		return -1;
-	if(w->useCache && !w->cacheHit)
+	if(gFileCache && w->useCache && !w->cacheHit)
 		FileCache_Add(gFileCache, ARC_ARG(w), w->name, w->buf, w->status);
 	return ((const LoaderVtbl_t*)base->vt)->finish(w) != 0;
 }
@@ -143,10 +191,26 @@ static int WaitBmpLoad_Finish(WaitLoader_t* l)
 	WaitBmpLoad_t* w = (WaitBmpLoad_t*)l;
 	Thread_t* t = l->w.thread;
 	char msg[0x100];
-	switch(BmpOp_DecodeBmp(w->bmpNo, l->buf))
+	int own=1;
+#ifdef __SWITCH__
+    own=l->buf!=gLoadPoolBuf[0];
+    // A completed, large raw RGBA load can transfer its allocation to the slot.
+    // Shrink before detaching so a small expression never pins the 32 MiB pool.
+    if(!own && l->status>=1048592 && l->status<=0x2000000u) {
+        uint16_t wh[4]; memcpy(wh,l->buf,sizeof wh);
+        if(wh[2]==32 && !wh[3] && 16ull+4ull*wh[0]*wh[1]==l->status) {
+            uint8_t *trimmed=realloc(l->buf,(size_t)l->status+16);
+            if(trimmed) {
+                gLoadPoolBuf[0]=NULL; gLoadPoolUsed[0]=0;
+                l->buf=trimmed;own=1;
+            }
+        }
+    }
+#endif
+    switch(BmpOp_DecodeBmpSized(w->bmpNo,l->buf,l->status))
 	{
 		case(int)0x80000001: // not a BMP
-			switch(BmpOp_PutRaw(w->bmpNo, l->buf))
+			switch(BmpOp_PutRawSized(w->bmpNo,&l->buf,l->status,own))
 			{
 				case 1: // not the engine's format either
 					sprintf(msg, MSG_BMP_NOT_BG, l->arc, l->name);

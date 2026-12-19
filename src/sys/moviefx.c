@@ -30,6 +30,9 @@
 
 #include <math.h>
 
+#ifdef __SWITCH__
+#include "switch_movie.inc"
+#else
 #define FX_FRAMES      4                   // frames in the ring
 #define FX_AUDIO_RATE  44100               // the mixer's rate (WM_MIX_RATE)
 #define FX_RING_FRAMES (FX_AUDIO_RATE * 2) // two seconds of sound
@@ -357,3 +360,5 @@ int MovieFx_Tick(void)
 	}
 	return 1;
 }
+
+#endif

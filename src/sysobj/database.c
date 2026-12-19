@@ -153,7 +153,15 @@ static uint8_t* GdbDecode(const uint8_t* file, uint32_t size, uint32_t* n)
 	if(!exact && out > GDB_WORK)
 		return NULL; // (more than the work buffer holds)
 	db = (uint8_t*)BGI_Alloc(exact ? (out ? out : 1) : GDB_WORK);
+#ifdef __SWITCH__
+	extern uint64_t OsSwitch_BootNowTick(void);
+	extern void OsSwitch_BootProfAddGdb(uint64_t dt);
+	uint64_t t0 = OsSwitch_BootNowTick();
 	*n = SdcDecode(db, file);
+	OsSwitch_BootProfAddGdb(OsSwitch_BootNowTick() - t0);
+#else
+	*n = SdcDecode(db, file);
+#endif
 	if(*n == 0 || (exact && *n != out))
 	{
 		BGI_Free(db);
@@ -430,7 +438,30 @@ int GlobalDB_Save(void)
 		ShowErrorBox(v3 ? MSG_SDC_ENCODE_FAILED_3 : MSG_SDC_ENCODE_FAILED);
 	}
 	GdbPath(path, GDB_FILE);
-	written = (uint32_t)WriteTextFile(path, enc, encSize);
+	{
+		static uint8_t* s_lastGdbEnc = NULL;
+		static uint32_t s_lastGdbSize = 0;
+		if(s_lastGdbEnc && s_lastGdbSize == encSize && memcmp(s_lastGdbEnc, enc, encSize) == 0)
+		{
+			BGI_Free(enc);
+			BGI_Free(db);
+			return 1;
+		}
+		written = (uint32_t)WriteTextFile(path, enc, encSize);
+		if(written == encSize)
+		{
+			if(s_lastGdbSize != encSize)
+			{
+				BGI_Free(s_lastGdbEnc);
+				s_lastGdbEnc = (uint8_t*)BGI_Alloc(encSize);
+			}
+			if(s_lastGdbEnc)
+			{
+				memcpy(s_lastGdbEnc, enc, encSize);
+				s_lastGdbSize = encSize;
+			}
+		}
+	}
 	BGI_Free(enc);
 	BGI_Free(db);
 	return written == encSize;
@@ -473,6 +504,11 @@ uint32_t GlobalDB_Load(void)
 	}
 	else if(gEngine->gen < GEN_1_529 || n >= kLayoutA.data)
 		result = Fixed_Apply(db, n, DetectLayout(db, n));
+	if(result == 0 && gEngine->gen < GEN_1_69_444)
+	{
+		/* 默认开启全部 8 个角色声音开关（gGlobalMem[0x3e..0x45]，仅限早期版本） */
+		memset(gGlobalMem + 0x3e, 1, 8);
+	}
 	BGI_Free(db);
 	return result;
 }

@@ -732,7 +732,7 @@ static const char* Formats(int op, EngineGen_t gen)
 		case 0x19:
 		case 0x1d:
 		case 0x1e: return "L";
-		case 0x12: return "S";
+		case 0x12: return "s";
 		case 0x18: return "w";
 		case 0x1a:
 		case 0x1b: return "Ls";

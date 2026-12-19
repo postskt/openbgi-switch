@@ -319,7 +319,7 @@ typedef struct PtclVis // a projected particle; linked in order from far to near
 static int ParticleEngine_RenderImpl(ParticleEngine_t* e, Bmp_t* dst, int cx, int cy, int32_t* outCount,
 	Rect_t* outRects)
 {
-	static PtclVis_t vis[PTCL_MAX]; // too large for the stack at 0x8000 entries (the original keeps its 4096 there)
+	static PtclVis_t vis[PTCL_MAX]; // 仅由主线程 ParticleScreen_Redraw 调用；避免 Switch 1MiB .tbss TLS 重定位异常
 	PtclVis_t* head = NULL;
 	Rect_t clip;
 	int n = 0, count = 0, i;

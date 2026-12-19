@@ -126,6 +126,17 @@ void Error_FreeKept(void)
 // show the box (the first error only while keeping), keep the message when asked, then throw the script error (no file, no thread context)
 void ThrowScriptError(const char* text)
 {
+#ifdef __SWITCH__
+	{
+		FILE* fp = fopen("sdmc:/bgi_boot.log", "a");
+		if(fp)
+		{
+			fprintf(fp, "[ThrowScriptError]\n%s\n[/ThrowScriptError]\n", text ? text : "(null)");
+			fflush(fp);
+			fclose(fp);
+		}
+	}
+#endif
 	if(!gKeptError)
 		ShowErrorBox(text);
 	if(gKeepErrors && !gKeptError)
@@ -150,30 +161,24 @@ void FormatErrorContext(char* dst, const char* msg, Thread_t* t)
 	uint32_t opIP = Thread_CurOpIP(t);
 	const uint8_t* code = t->code + opIP;
 	uint32_t insn = code[0];
-	ModuleNode_t* mods;
-	uint32_t count;
+	ModuleNode_t* m;
 
 	if(insn >= 0x80)
 		insn = (insn << 8) + code[1];
 
-	count = Thread_ExportModules(t, &mods);
-	if(count > 0)
+	/* 禁止在错误处理路径调用 Thread_ExportModules（内部调用 BGI_Alloc），
+	 * 改为直接只读遍历 t->modules 链表，避免堆异常时二次崩溃。 */
+	m = t->modules;
+	while(m && m->base > opIP)
+		m = m->next;
+
+	if(m)
 	{
-		// the export is newest-first; find the module that holds opIP
-		ModuleNode_t* m = mods;
-		if(m->base > opIP)
-		{
-			do
-			{
-				m++;
-			} while(m->base > opIP);
-		}
 		sprintf(dst,
 			"Thread No. [ %d ] , Program [ %s ]\n\n"
 			"IP [ Thread : $%.8X / Program : $%.8X ] , Instruction No. [ $%X ] , SP [ $%.8X ]\n\n%s",
-			(int)Thread_GetId(t), m->name, (unsigned)opIP, (unsigned)(opIP - m->base),
+			(int)Thread_GetId(t), m->name ? m->name : "(null)", (unsigned)opIP, (unsigned)(opIP - m->base),
 			(unsigned)insn, (unsigned)Thread_GetFP(t), msg);
-		BGI_Free(mods);
 	}
 	else
 	{
@@ -185,8 +190,21 @@ void FormatErrorContext(char* dst, const char* msg, Thread_t* t)
 // the script error with context: format, write BGIError.txt in the base directory, show and throw
 void ScriptError(const char* msg, Thread_t* t)
 {
+	extern void OsSwitch_BootLog(const char* logMsg);
 	char text[0x400];
 	FormatErrorContext(text, msg, t);
+	OsSwitch_BootLog(text);
+#ifdef __SWITCH__
+	{
+		FILE* efp = fopen("sdmc:/bgi_exit.txt", "a");
+		if(efp)
+		{
+			fprintf(efp, "[ScriptError] %s\n", text);
+			fflush(efp);
+			fclose(efp);
+		}
+	}
+#endif
 	WriteTextFile("BGIError.txt", text, (uint32_t)strlen(text));
 	ThrowScriptError(text);
 }

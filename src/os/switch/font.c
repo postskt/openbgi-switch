@@ -8,6 +8,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_SYNTHESIS_H
 #include FT_OUTLINE_H
 #include FT_SIZES_H
 #include FT_SYNTHESIS_H
@@ -21,6 +22,8 @@ static uint32_t gCustomFontMemSize = 0;
 #ifdef __SWITCH__
 static PlFontData gSharedFont;
 static bool gSharedFontLoaded = false;
+static PlFontData gSharedFontStd;
+static bool gSharedFontStdLoaded = false;
 #endif
 
 struct OsFont
@@ -48,14 +51,24 @@ static bool FtInit(void)
 	Result rc = plInitialize(PlServiceType_User);
 	if(R_SUCCEEDED(rc))
 	{
-		rc = plGetSharedFontByType(&gSharedFont, PlSharedFontType_Standard);
+		rc = plGetSharedFontByType(&gSharedFont, PlSharedFontType_ChineseSimplified);
 		if(R_SUCCEEDED(rc))
 		{
+			gSharedFontLoaded = true;
+		}
+		if(R_SUCCEEDED(plGetSharedFontByType(&gSharedFontStd, PlSharedFontType_Standard)))
+		{
+			gSharedFontStdLoaded = true;
+		}
+		if(!gSharedFontLoaded && gSharedFontStdLoaded)
+		{
+			gSharedFont = gSharedFontStd;
 			gSharedFontLoaded = true;
 		}
 	}
 #endif
 
+	OsSwitch_BootLog("[3/6] Font load");
 	return true;
 }
 
@@ -96,8 +109,10 @@ static bool ResolveFont(char* out, size_t n)
 	static const char* candidates[] = {
 		"romfs:/font.ttf",
 		"romfs:/default.ttf",
+		"sdmc:/switch/frelove/romfs/font.ttf",
 		"romfs:/font.otf",
 		"romfs:/msgothic.ttc",
+		"sdmc:/switch/amairo_chocolate_2/font.ttf",
 		"sdmc:/switch/openbgi/font.ttf",
 		"sdmc:/switch/openbgi/default.ttf",
 		NULL
@@ -137,16 +152,38 @@ int OS_FontFaceExists(const char* face)
 
 int OS_FontEnumFaces(char* buf, int charset, int* outBytes)
 {
-	BGI_UNUSED(buf);
+	static const char* const kFaces[] = {
+		"\xe6\x80\x9d\xe6\xba\x90\xe9\xbb\x91\xe4\xbd\x93 Medium", // 思源黑体 Medium (UTF-8)
+		"SourceHanSansSC-Medium",
+		"System"
+	};
+	int bytes = 0;
+	int count = (int)(sizeof(kFaces) / sizeof(kFaces[0]));
+	int i;
 	BGI_UNUSED(charset);
+	if(buf)
+		memset(buf, 0, 0x8000);
+	for(i = 0; i < count; i++)
+	{
+		int len = (int)strlen(kFaces[i]) + 1;
+		if(buf)
+		{
+			memcpy(buf + bytes, kFaces[i], (size_t)len);
+		}
+		bytes += len;
+	}
 	if(outBytes)
-		*outBytes = 0;
-	return 0;
+		*outBytes = 0x8000;
+	return count;
 }
+
+static FT_Face gFallbackFace = NULL;
 
 OsFont_t* OS_FontOpen(const char* face, int height, int width, int bold, int italic)
 {
-	BGI_UNUSED(face);
+	char dbg[0x400];
+	snprintf(dbg, sizeof dbg, "face='%s' h=%d w=%d bold=%d customMem=%p customPath='%s' shared=%d",
+		face ? face : "(null)", height, width, bold, gCustomFontMem, gCustomFontPath, (int)gSharedFontLoaded);
 	if(height <= 0 || !FtInit())
 		return NULL;
 
@@ -161,6 +198,7 @@ OsFont_t* OS_FontOpen(const char* face, int height, int width, int bold, int ita
 
 	char fontPath[PATH_MAX];
 	FT_Error err = -1;
+	fontPath[0] = 0;
 
 	/* 1. 若有内存字体 */
 	if(gCustomFontMem && gCustomFontMemSize > 0)
@@ -169,21 +207,53 @@ OsFont_t* OS_FontOpen(const char* face, int height, int width, int bold, int ita
 	}
 
 	/* 2. 尝试从文件系统加载 */
-	if(err != 0 && ResolveFont(fontPath, sizeof(fontPath)))
+	static FT_Face gCachedFace = NULL;
+	if(err != 0 && gCachedFace)
 	{
-		err = FT_New_Face(gFt, fontPath, 0, &f->face);
+		f->face = gCachedFace;
+		err = 0;
+	}
+	else if(err != 0 && ResolveFont(fontPath, sizeof(fontPath)))
+	{
+		err = FT_New_Face(gFt, fontPath, 0, &gCachedFace);
+		if(err == 0)
+		{
+			f->face = gCachedFace;
+			if(!gFallbackFace)
+			{
+				if(FT_New_Face(gFt, "romfs:/font_fallback.ttf", 0, &gFallbackFace) == 0)
+				{
+					if(FT_Select_Charmap(gFallbackFace, FT_ENCODING_UNICODE) != 0 && gFallbackFace->num_charmaps > 0)
+						FT_Set_Charmap(gFallbackFace, gFallbackFace->charmaps[0]);
+				}
+			}
+		}
 	}
 
-	/* 3. 在 Switch 上尝试加载系统共享字体 (全套中日韩字库) */
+	/* 3. 在 Switch 上尝试加载系统共享字体 (简体中文字库优先，标准字库作回退) */
 #ifdef __SWITCH__
 	if(err != 0 && gSharedFontLoaded)
 	{
 		err = FT_New_Memory_Face(gFt, (const FT_Byte*)gSharedFont.address, (FT_Long)gSharedFont.size, 0, &f->face);
 	}
+	if(!gFallbackFace && gSharedFontStdLoaded)
+	{
+		if(FT_New_Memory_Face(gFt, (const FT_Byte*)gSharedFontStd.address, (FT_Long)gSharedFontStd.size, 0, &gFallbackFace) == 0)
+		{
+			if(FT_Select_Charmap(gFallbackFace, FT_ENCODING_UNICODE) != 0 && gFallbackFace->num_charmaps > 0)
+				FT_Set_Charmap(gFallbackFace, gFallbackFace->charmaps[0]);
+		}
+	}
 #endif
 
 	if(err != 0 || !f->face)
 	{
+		FILE* df = fopen("sdmc:/switch/openbgi/fontdbg.txt", "w");
+		if(df)
+		{
+			fprintf(df, "%s\nresolved='%s' ftErr=%d sharedLoaded=%d\n", dbg, fontPath, (int)err, (int)gSharedFontLoaded);
+			fclose(df);
+		}
 		free(f);
 		return NULL;
 	}
@@ -220,6 +290,14 @@ OsFont_t* OS_FontOpen(const char* face, int height, int width, int bold, int ita
 		}
 	}
 
+	{
+		static bool s_fontLogged = false;
+		if(!s_fontLogged)
+		{
+			s_fontLogged = true;
+			OsSwitch_BootLog("[3/6] Font load");
+		}
+	}
 	return f;
 }
 
@@ -232,9 +310,39 @@ void OS_FontClose(OsFont_t* f)
 {
 	if(!f)
 		return;
-	if(f->face)
-		FT_Done_Face(f->face);
+	/* 避免 FreeType2 2.13.3 在频繁开关 MonoFont 时触发 tt_glyphzone_done 堆释放崩溃 */
+	f->face = NULL;
 	free(f);
+}
+
+/* the code point of the character (`len` bytes) in the current text encoding:
+ * UTF-8 first (1..4 bytes), falling back to GBK (CP936) when gOsTextGbk is set,
+ * or Shift-JIS (CP932) otherwise */
+static uint32_t OsSwitch_FontCodePoint(const char* s, int len)
+{
+	const uint8_t* u = (const uint8_t*)s;
+	uint8_t b0 = u[0];
+	if(b0 < 0x80)
+		return b0;
+	if(gOsTextGbk && !gOsTextUtf8 && len == 2 && b0 >= 0x81 && b0 <= 0xfe)
+		return OsSwitch_GbkChar((uint16_t)((b0 << 8) | u[1]));
+	if(len >= 2 && b0 >= 0xC2 && b0 <= 0xDF && (u[1] & 0xC0) == 0x80)
+		return ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(u[1] & 0x3F);
+	if(len >= 3 && b0 >= 0xE0 && b0 <= 0xEF && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80)
+		return ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(u[1] & 0x3F) << 6) | (uint32_t)(u[2] & 0x3F);
+	if(len >= 4 && b0 >= 0xF0 && b0 <= 0xF4 && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80 && (u[3] & 0xC0) == 0x80)
+		return ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(u[1] & 0x3F) << 12) | ((uint32_t)(u[2] & 0x3F) << 6) | (uint32_t)(u[3] & 0x3F);
+	if(gOsTextGbk)
+	{
+		if(len >= 2 && b0 >= 0x81 && b0 <= 0xfe)
+			return OsSwitch_GbkChar((uint16_t)((b0 << 8) | u[1]));
+		return b0;
+	}
+	if(len >= 2 && ((b0 >= 0x81 && b0 <= 0x9f) || (b0 >= 0xe0 && b0 <= 0xfc)))
+		return OsSwitch_SjisChar((uint16_t)((b0 << 8) | u[1]));
+	if(b0 >= 0xa1 && b0 <= 0xdf)
+		return OsSwitch_SjisChar(b0);
+	return b0;
 }
 
 /* 测量字符步进宽度 */
@@ -243,17 +351,56 @@ int OS_FontCharAdvance(OsFont_t* f, const char* sjis, int len)
 	if(!f || !f->face || !sjis || len <= 0)
 		return 0;
 
-	uint32_t cp = OsCommon_CodePoint(sjis, len, OsSwitch_SjisChar);
-	FT_UInt glyph_index = FT_Get_Char_Index(f->face, cp);
+	FT_Set_Pixel_Sizes(f->face, 0, f->height);
+	uint32_t cp = OsSwitch_FontCodePoint(sjis, len);
+	{
+#if 0
+		static int s_fontHexLog = 0;
+		if(s_fontHexLog < 15 && (unsigned char)sjis[0] >= 0x80)
+		{
+			s_fontHexLog++;
+			FILE* df = fopen("sdmc:/font_hex.log", s_fontHexLog == 1 ? "w" : "a");
+			if(df)
+			{
+				uint8_t u8[4] = {0};
+				int ulen = 0;
+				if(cp < 0x80) { u8[0] = (uint8_t)cp; ulen = 1; }
+				else if(cp < 0x800) { u8[0] = 0xC0 | (cp >> 6); u8[1] = 0x80 | (cp & 0x3F); ulen = 2; }
+				else if(cp < 0x10000) { u8[0] = 0xE0 | (cp >> 12); u8[1] = 0x80 | ((cp >> 6) & 0x3F); u8[2] = 0x80 | (cp & 0x3F); ulen = 3; }
+				else { u8[0] = 0xF0 | (cp >> 18); u8[1] = 0x80 | ((cp >> 12) & 0x3F); u8[2] = 0x80 | ((cp >> 6) & 0x3F); u8[3] = 0x80 | (cp & 0x3F); ulen = 4; }
+				fprintf(df, "[FontHex#%d] in=", s_fontHexLog);
+				for(int i = 0; i < len && i < 8; i++)
+					fprintf(df, "%02X ", (unsigned char)sjis[i]);
+				fprintf(df, "-> cp=U+%04X utf8=", (unsigned)cp);
+				for(int i = 0; i < ulen; i++)
+					fprintf(df, "%02X ", u8[i]);
+				fprintf(df, "\n");
+				fclose(df);
+			}
+		}
+#endif
+	}
+	FT_Face useFace = f->face;
+	FT_UInt glyph_index = FT_Get_Char_Index(useFace, cp);
+	if(glyph_index == 0 && gFallbackFace)
+	{
+		FT_UInt fb_idx = FT_Get_Char_Index(gFallbackFace, cp);
+		if(fb_idx != 0)
+		{
+			useFace = gFallbackFace;
+			glyph_index = fb_idx;
+		}
+	}
 	if(glyph_index == 0)
 	{
 		/* 缺省宽度：半角/全角估算 */
 		return (len == 1) ? f->width : (f->width * 2);
 	}
 
-	if(FT_Load_Glyph(f->face, glyph_index, FT_LOAD_DEFAULT) == 0)
+	FT_Set_Pixel_Sizes(useFace, 0, f->height);
+	if(FT_Load_Glyph(useFace, glyph_index, FT_LOAD_DEFAULT) == 0)
 	{
-		int adv = (int)(f->face->glyph->advance.x >> 6);
+		int adv = (int)(useFace->glyph->advance.x >> 6);
 		return adv > 0 ? adv : ((len == 1) ? f->width : (f->width * 2));
 	}
 
@@ -266,29 +413,72 @@ void OS_FontRender(OsFont_t* f, const char* sjis, int len, uint8_t* buf, int pit
 	if(!f || !f->face || !sjis || len <= 0 || !buf || pitch <= 0 || w <= 0 || h <= 0)
 		return;
 
-	uint32_t cp = OsCommon_CodePoint(sjis, len, OsSwitch_SjisChar);
-	FT_UInt glyph_index = FT_Get_Char_Index(f->face, cp);
+	FT_Set_Pixel_Sizes(f->face, 0, f->height);
+	uint32_t cp = OsSwitch_FontCodePoint(sjis, len);
+	{
+#if 0
+		static int s_fontHexLog = 0;
+		if(s_fontHexLog < 15 && (unsigned char)sjis[0] >= 0x80)
+		{
+			s_fontHexLog++;
+			FILE* df = fopen("sdmc:/font_hex.log", s_fontHexLog == 1 ? "w" : "a");
+			if(df)
+			{
+				uint8_t u8[4] = {0};
+				int ulen = 0;
+				if(cp < 0x80) { u8[0] = (uint8_t)cp; ulen = 1; }
+				else if(cp < 0x800) { u8[0] = 0xC0 | (cp >> 6); u8[1] = 0x80 | (cp & 0x3F); ulen = 2; }
+				else if(cp < 0x10000) { u8[0] = 0xE0 | (cp >> 12); u8[1] = 0x80 | ((cp >> 6) & 0x3F); u8[2] = 0x80 | (cp & 0x3F); ulen = 3; }
+				else { u8[0] = 0xF0 | (cp >> 18); u8[1] = 0x80 | ((cp >> 12) & 0x3F); u8[2] = 0x80 | ((cp >> 6) & 0x3F); u8[3] = 0x80 | (cp & 0x3F); ulen = 4; }
+				fprintf(df, "[FontHex#%d] in=", s_fontHexLog);
+				for(int i = 0; i < len && i < 8; i++)
+					fprintf(df, "%02X ", (unsigned char)sjis[i]);
+				fprintf(df, "-> cp=U+%04X utf8=", (unsigned)cp);
+				for(int i = 0; i < ulen; i++)
+					fprintf(df, "%02X ", u8[i]);
+				fprintf(df, "\n");
+				fclose(df);
+			}
+		}
+#endif
+	}
+	FT_Face useFace = f->face;
+	FT_UInt glyph_index = FT_Get_Char_Index(useFace, cp);
+	if(glyph_index == 0 && gFallbackFace)
+	{
+		FT_UInt fb_idx = FT_Get_Char_Index(gFallbackFace, cp);
+		if(fb_idx != 0)
+		{
+			useFace = gFallbackFace;
+			glyph_index = fb_idx;
+		}
+	}
 	if(glyph_index == 0)
 		return;
 
-	FT_Int32 load_flags = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL;
-	if(FT_Load_Glyph(f->face, glyph_index, load_flags) != 0)
+	FT_Set_Pixel_Sizes(useFace, 0, f->height);
+	FT_Int32 load_flags = FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL;
+	if(FT_Load_Glyph(useFace, glyph_index, load_flags) != 0)
 		return;
 
 	if(f->bold)
-	{
-		FT_GlyphSlot_Embolden(f->face->glyph);
-	}
+		FT_GlyphSlot_Embolden(useFace->glyph);
+	if(FT_Render_Glyph(useFace->glyph, FT_RENDER_MODE_NORMAL) != 0)
+		return;
 	if(f->italic)
 	{
-		FT_GlyphSlot_Oblique(f->face->glyph);
+		FT_GlyphSlot_Oblique(useFace->glyph);
 	}
 
-	FT_GlyphSlot slot = f->face->glyph;
+	FT_GlyphSlot slot = useFace->glyph;
 	FT_Bitmap* bmp = &slot->bitmap;
 
 	int x0 = slot->bitmap_left;
 	int y0 = f->ascent - slot->bitmap_top;
+	if(y0 + (int)bmp->rows > h)
+		y0 = h - (int)bmp->rows;
+	if(y0 < 0)
+		y0 = 0;
 
 	for(int r = 0; r < (int)bmp->rows; r++)
 	{
@@ -316,7 +506,92 @@ void OS_FontRender(OsFont_t* f, const char* sjis, int len, uint8_t* buf, int pit
 	}
 }
 
+/* 光栅化字符至 1-bit MSB-first 单色位图（供 MonoFont 使用） */
 void OS_FontRenderMono(OsFont_t* f, const char* sjis, int len, uint8_t* bits, int pitch, int w, int h)
 {
-	OS_FontRender(f, sjis, len, bits, pitch, w, h);
+	if(!f || !f->face || !sjis || len <= 0 || !bits || pitch <= 0 || w <= 0 || h <= 0)
+		return;
+
+	FT_Set_Pixel_Sizes(f->face, 0, f->height);
+	uint32_t cp = OsSwitch_FontCodePoint(sjis, len);
+	{
+#if 0
+		static int s_fontHexLog = 0;
+		if(s_fontHexLog < 15 && (unsigned char)sjis[0] >= 0x80)
+		{
+			s_fontHexLog++;
+			FILE* df = fopen("sdmc:/font_hex.log", s_fontHexLog == 1 ? "w" : "a");
+			if(df)
+			{
+				uint8_t u8[4] = {0};
+				int ulen = 0;
+				if(cp < 0x80) { u8[0] = (uint8_t)cp; ulen = 1; }
+				else if(cp < 0x800) { u8[0] = 0xC0 | (cp >> 6); u8[1] = 0x80 | (cp & 0x3F); ulen = 2; }
+				else if(cp < 0x10000) { u8[0] = 0xE0 | (cp >> 12); u8[1] = 0x80 | ((cp >> 6) & 0x3F); u8[2] = 0x80 | (cp & 0x3F); ulen = 3; }
+				else { u8[0] = 0xF0 | (cp >> 18); u8[1] = 0x80 | ((cp >> 12) & 0x3F); u8[2] = 0x80 | ((cp >> 6) & 0x3F); u8[3] = 0x80 | (cp & 0x3F); ulen = 4; }
+				fprintf(df, "[FontHex#%d] in=", s_fontHexLog);
+				for(int i = 0; i < len && i < 8; i++)
+					fprintf(df, "%02X ", (unsigned char)sjis[i]);
+				fprintf(df, "-> cp=U+%04X utf8=", (unsigned)cp);
+				for(int i = 0; i < ulen; i++)
+					fprintf(df, "%02X ", u8[i]);
+				fprintf(df, "\n");
+				fclose(df);
+			}
+		}
+#endif
+	}
+	FT_Face useFace = f->face;
+	FT_UInt glyph_index = FT_Get_Char_Index(useFace, cp);
+	if(glyph_index == 0 && gFallbackFace)
+	{
+		FT_UInt fb_idx = FT_Get_Char_Index(gFallbackFace, cp);
+		if(fb_idx != 0)
+		{
+			useFace = gFallbackFace;
+			glyph_index = fb_idx;
+		}
+	}
+	if(glyph_index == 0)
+		return;
+
+	FT_Set_Pixel_Sizes(useFace, 0, f->height);
+	FT_Int32 load_flags = FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL;
+	if(FT_Load_Glyph(useFace, glyph_index, load_flags) != 0)
+		return;
+
+	FT_GlyphSlot_Embolden(useFace->glyph);
+	if(FT_Render_Glyph(useFace->glyph, FT_RENDER_MODE_NORMAL) != 0)
+		return;
+	if(f->italic)
+		FT_GlyphSlot_Oblique(f->face->glyph);
+
+	FT_GlyphSlot slot = f->face->glyph;
+	FT_Bitmap* bmp = &slot->bitmap;
+	int x0 = slot->bitmap_left;
+	int y0 = f->ascent - slot->bitmap_top;
+
+	for(int r = 0; r < (int)bmp->rows; r++)
+	{
+		int dy = y0 + r;
+		if(dy < 0 || dy >= h)
+			continue;
+
+		const uint8_t* srcRow = bmp->buffer + r * bmp->pitch;
+		uint8_t* dstRow = bits + dy * pitch;
+
+		for(int c = 0; c < (int)bmp->width; c++)
+		{
+			int dx = x0 + c;
+			if(dx < 0 || dx >= w)
+				continue;
+
+			if(srcRow[c] >= 96)
+			{
+				int byteIdx = dx >> 3;
+				if(byteIdx < pitch)
+					dstRow[byteIdx] |= (uint8_t)(0x80u >> (dx & 7));
+			}
+		}
+	}
 }

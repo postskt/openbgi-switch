@@ -131,6 +131,7 @@ void Blit_FilterKind2(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level);
 void Blit_FilterKind3(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level);   // filter kind 3, "91 1D" mode 1: blend toward src XOR colour
 void Blit_TintKeepAlpha(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level); // 1.494 on: "91 1D" mode 3, blend toward colour keeping alpha
 void Blit_AddColour(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level);     // 1.494 on: "91 1D" mode 4, add colour * level keeping alpha
+void Blit_SubColour(Bmp_t* dst, const Bmp_t* src, uint32_t colour, int level);     // 1.669 on: "91 1D" mode 5, sub colour * level keeping alpha
 /* "90 19" and background type 4: src placed at (x, y) of dst and drawn
  * through the GRAY8 map `gray` of its size, revealed where the map is
  * below the threshold set by param / level.  0 ok, 1 modes differ, 3 level
@@ -194,6 +195,10 @@ int Blit_MaskedTo(Bmp_t* tmp, const Bmp_t* src, const Bmp_t* gray);
  * writes into a picture of the source's mode. */
 int Blit_Xform(Bmp_t* dst, int32_t x16, int32_t y16, const Bmp_t* src, int32_t cx16, int32_t cy16,
 	int32_t angle, int32_t sx, int32_t sy, int level, int smooth);
+#ifdef __SWITCH__
+void Blit_SamplePair(Bmp_t* dst,const Bmp_t* a,const Bmp_t* b,int ratio,
+    int x,int y,int cx,int cy,int angle,int sx,int sy,int level,int copy);
+#endif
 int Blit_XformCopy(Bmp_t* dst, int32_t x16, int32_t y16, const Bmp_t* src, int32_t cx16, int32_t cy16,
 	int32_t angle, int32_t sx, int32_t sy, int level, int smooth);
 // the vertical-only transform of the zoomed frame presentation (sy 16.16; angle 0, sx 1.0); 32-bit pictures, no checks

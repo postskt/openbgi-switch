@@ -35,6 +35,23 @@ int SjisGetChar(uint32_t* out, const char* s)
 	return dbcs;
 }
 
+// 1 for the first byte of a double-byte GBK character (0x81 .. 0xFE; the trails of 0xA1..0xDF are what Shift-JIS calls half-width katakana)
+static int GbkIsLead(uint8_t c)
+{
+	return c >= 0x81 && c <= 0xfe;
+}
+
+// the GBK character at s as lead << 8 | trail (or the single byte); 1 when it is double byte
+static int GbkGetChar(uint32_t* out, const char* s)
+{
+	uint32_t c = (uint8_t)s[0];
+	int dbcs = GbkIsLead((uint8_t)c);
+	if(dbcs)
+		c = (c << 8) + (uint8_t)s[1];
+	*out = c;
+	return dbcs;
+}
+
 // the line-head prohibition set (kinsoku): the characters a line must not start with
 static const char kKinsoku[] =
 	",.\xa4\xa1:;?!\xde\xdf\xa5"                                       // , . ､ ｡ : ; ? ! ﾞ ﾟ ･ (ASCII and half-width punctuation, sound marks, middle dot)
@@ -51,14 +68,16 @@ int IsKinsokuChar(uint32_t ch)
 	static uint32_t codes[64];
 	static int count = 0, mode = -1;
 	int i;
-	if(mode != gTextUtf8)
+	if(mode != gTextUtf8 + 2 * gTextGbk)
 	{
 		const char* p = kKinsoku;
 		count = 0;
 		while(*p && count < (int)BGI_COUNTOF(codes))
 			codes[count++] = TextTableChar(&p);
-		mode = gTextUtf8;
+		mode = gTextUtf8 + 2 * gTextGbk;
 	}
+	if(gTextGbk)
+		ch = OS_GbkToCodePoint((uint16_t)ch); // the table is in Unicode here, the text in GBK codes
 	for(i = 0; i < count; i++)
 		if(codes[i] == ch)
 			return 1;
@@ -176,7 +195,7 @@ void SplitPath(const char* path, char* drive, char* dir, char* fname, char* ext)
 		drive[0] = 0;
 	for(end = p; *end; end++)
 	{
-		if(SjisIsLead((uint8_t)*end) && end[1])
+		if((gTextGbk ? GbkIsLead((uint8_t)*end) : SjisIsLead((uint8_t)*end)) && end[1])
 		{
 			end++;
 			continue;
@@ -220,12 +239,30 @@ void SplitPath(const char* path, char* drive, char* dir, char* fname, char* ext)
 // ---- the text encoding -------------------------------------------------------------
 
 int gTextUtf8;
+int gTextGbk;
+static int gTextGbkLocked;
 
-// "81 00": select TEXT_SJIS or TEXT_UTF8 for the script text; the OS layer follows (window titles, message boxes, font rendering)
+// "81 00" of 1.653 on, and the games.json "text" field of the GBK patches:
+// select TEXT_SJIS / TEXT_UTF8 / TEXT_GBK for the script text; the OS layer follows (window titles, message boxes, font rendering)
 void Text_SetEncoding(int mode)
 {
-	gTextUtf8 = mode == TEXT_UTF8;
-	OS_SetTextEncoding(gTextUtf8);
+	if(mode == TEXT_GBK)
+	{
+		gTextGbkLocked = 1;
+		gTextUtf8 = 0;
+		gTextGbk = 1;
+	}
+	else if(gTextGbkLocked)
+	{
+		gTextUtf8 = mode == TEXT_UTF8;
+		gTextGbk = 1;
+	}
+	else
+	{
+		gTextUtf8 = mode == TEXT_UTF8;
+		gTextGbk = 0;
+	}
+	OS_SetTextEncoding(mode);
 }
 
 // one UTF-8 sequence, trusting its continuation bytes; the byte count
@@ -286,6 +323,15 @@ int TextGetCharMode(uint32_t* out, int* wide, const char* s, uint32_t mode)
 			*wide = c >= 0x80 && !(c >= 0xff61 && c < 0xffa0);
 		return len;
 	}
+	if(mode == TEXT_GBK)
+	{
+		// a GBK character as the raw double-byte code (the code space of the Chinese patches), ASCII as one byte
+		len = GbkGetChar(&c, s) ? 2 : 1;
+		*out = c;
+		if(wide)
+			*wide = len == 2;
+		return len;
+	}
 	len = SjisGetChar(&c, s) ? 2 : 1;
 	*out = c;
 	if(wide)
@@ -296,7 +342,19 @@ int TextGetCharMode(uint32_t* out, int* wide, const char* s, uint32_t mode)
 // the character at s in the current encoding: its code and byte length
 int TextGetChar(uint32_t* out, const char* s)
 {
-	return TextGetCharMode(out, NULL, s, gTextUtf8 ? TEXT_UTF8 : TEXT_SJIS);
+	if(!gTextUtf8 && !gTextGbk && s)
+	{
+		const uint8_t* u = (const uint8_t*)s;
+		uint8_t b0 = u[0];
+		if((b0 >= 0xC2 && b0 <= 0xDF && (u[1] & 0xC0) == 0x80) ||
+		   (b0 >= 0xE0 && b0 <= 0xEF && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80) ||
+		   (b0 >= 0xF0 && b0 <= 0xF4 && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80 && (u[3] & 0xC0) == 0x80))
+		{
+			gTextUtf8 = 1;
+			return TextGetCharMode(out, NULL, s, TEXT_UTF8);
+		}
+	}
+	return TextGetCharMode(out, NULL, s, gTextUtf8 ? TEXT_UTF8 : gTextGbk ? TEXT_GBK : TEXT_SJIS);
 }
 
 // the byte length of the character at s in the current encoding
@@ -355,15 +413,15 @@ int TextPutChar(char* dst, uint32_t code)
 }
 
 /* the next character of a Shift-JIS literal (the punctuation tables of
- * the text code) as a code of the current code space: in UTF-8 mode a
- * double-byte character is converted to its code point and a half-width
+ * the text code) as a code of the current code space: in UTF-8 or GBK mode
+ * a double-byte character is converted to its code point and a half-width
  * katakana byte to U+FF61 ..; *p advances past the character */
 uint32_t TextTableChar(const char** p)
 {
 	uint32_t c;
 	int dbcs = SjisGetChar(&c, *p);
 	*p += dbcs ? 2 : 1;
-	if(gTextUtf8)
+	if(gTextUtf8 || gTextGbk)
 	{
 		if(dbcs)
 			c = OS_SjisToCodePoint((uint16_t)c);
@@ -376,6 +434,8 @@ uint32_t TextTableChar(const char** p)
 // 1 when `code` (a TextGetChar code) is one of the characters of the Shift-JIS literal `sjisSet`
 int TextCodeInSet(uint32_t code, const char* sjisSet)
 {
+	if(gTextGbk)
+		code = OS_GbkToCodePoint((uint16_t)code); // the set is read in Unicode, the text is GBK codes
 	while(*sjisSet)
 		if(TextTableChar(&sjisSet) == code)
 			return 1;
@@ -405,7 +465,7 @@ uint32_t TextSniff(const char* s)
 			int n = 1, i;
 			while(b & (0x80u >> n))
 				n++;
-			if(n < 2)
+			if(n < 2 || (gTextGbk && n == 2))
 				return TEXT_SJIS;
 			for(i = 1; i < n; i++)
 				if((p[i] & 0xc0) != 0x80)

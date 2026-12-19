@@ -99,6 +99,9 @@ struct FileSet
 	int listCount;    // member archive files
 	char** list;      // their file names (lower case)
 	FileSet_t* inner; // private FileSet chain for the members
+	File_t cachedFile;
+	int cachedOpen;
+	void* fileLock;
 };
 
 /* The archive manager is the chain starting at gArcMgr: a node per archive
@@ -174,6 +177,7 @@ int DriveReady(const char* path);                                               
  * then the loaded size or -1; a sound job writes -1 while pending, then 0
  * or an 0x8xxxxxxx error */
 void Loader_QueueFile(uint32_t* status, void* buf, const char* arc, const char* name);
+void Loader_QueueFileCap(uint32_t* status, void** pBuf, uint32_t cap, const char* arc, const char* name);
 void Loader_QueueSe(uint32_t* status, int slot, const void* desc, int fadeInMs, double gain, double rate);
 void Loader_Start(void);
 void Loader_Stop(void);
@@ -183,6 +187,7 @@ void Loader_Stop(void);
  * CompressedBG.  Returns the size in buf.  Prompts for the disc while the
  * file is missing; throws when the user gives up (or without a disc). */
 uint32_t LoadFile(void* buf, const char* arc, const char* name);
+uint32_t LoadFileCap(void** pBuf, uint32_t cap, const char* arc, const char* name);
 /* "80 31" up to 1.69 build 444, "81 30" of 1.529 on: part of a file as
  * stored; 0 ok, 1 not found, 2 the range reaches past the end, 3 the size
  * exceeds the file, -1 short read */

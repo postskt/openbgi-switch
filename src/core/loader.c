@@ -39,6 +39,48 @@ void Loader_QueueFile(uint32_t* status, void* buf, const char* arc, const char* 
 	}
 	else
 	{
+#ifdef __SWITCH__
+		FILE* efp = fopen("sdmc:/bgi_loaderr.txt", "a");
+		if(efp)
+		{
+			fprintf(efp, "[LoaderFail] arc=%s name=%s\n", arc ? arc : "(null)", name ? name : "(null)");
+			fclose(efp);
+		}
+#endif
+		*status = 0xffffffffu;
+	}
+}
+
+void Loader_QueueFileCap(uint32_t* status, void** pBuf, uint32_t cap, const char* arc, const char* name)
+{
+	BgiTryFrame_t frame;
+	*status = 0;
+	if(BGI_TRY(frame))
+	{
+		uint32_t r = LoadFileCap(pBuf, cap, arc, name);
+        if(!r || r>=0x80000000u) {
+#ifdef __SWITCH__
+            FILE* fp=fopen("sdmc:/bgi_loaderr.log","a");
+            if(fp) {
+                fprintf(fp,"load failed %s %s code=%08x\n",arc?arc:"-",name?name:"-",r);
+                fclose(fp);
+            }
+#endif
+            r=0xffffffffu;
+        }
+		BGI_END_TRY(frame);
+		*status = r;
+	}
+	else
+	{
+#ifdef __SWITCH__
+		FILE* efp = fopen("sdmc:/bgi_loaderr.txt", "a");
+		if(efp)
+		{
+			fprintf(efp, "[LoaderFail] arc=%s name=%s\n", arc ? arc : "(null)", name ? name : "(null)");
+			fclose(efp);
+		}
+#endif
 		*status = 0xffffffffu;
 	}
 }
@@ -103,6 +145,10 @@ void Loader_FreeCache(void)
 void Loader_SetCacheSize(uint32_t capacity)
 {
 	Loader_FreeCache();
+#ifdef __SWITCH__
+	if(capacity > 48u * 1024u * 1024u)
+		capacity = 48u * 1024u * 1024u;
+#endif
 	if(capacity > 0)
 		gFileCache = FileCache_New(capacity);
 }

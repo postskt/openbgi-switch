@@ -78,19 +78,33 @@ static bool IsSavePath(const char* p)
 static void NormalizeWinPath(const char* win, char* relOut, size_t n)
 {
 	char utf[PATH_MAX * 2];
+	if(!win || !relOut || n == 0)
+	{
+		if(relOut && n) relOut[0] = 0;
+		return;
+	}
 	OsSwitch_SjisToUtf8(win, utf, sizeof(utf));
 
 	const char* p = utf;
-	/* 跳过驱动器盘符 (如 "C:") */
-	if(((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':')
+	/* 循环跳过驱动器盘符 (如 "C:\" 或重复的 "C:\C:\") 与前导 "./"、"/"、"\" */
+	while(1)
 	{
-		p += 2;
+		if(((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':')
+		{
+			p += 2;
+			continue;
+		}
+		if(*p == '.' && (p[1] == '\\' || p[1] == '/'))
+		{
+			p += 2;
+			continue;
+		}
 		if(*p == '\\' || *p == '/')
+		{
 			p++;
-	}
-	else if(*p == '\\' || *p == '/')
-	{
-		p++;
+			continue;
+		}
+		break;
 	}
 
 	/* 转换分隔符并去除非法前缀 */
@@ -120,15 +134,32 @@ void OsSwitch_Path(const char* win, char* out, size_t n)
 	char rel[PATH_MAX];
 	NormalizeWinPath(win, rel, sizeof(rel));
 
-	/* 1. 先探测是否在可写 saves 目录下 */
+	/* 1. 先探测是否在可写 saves 目录下 (先查内存缓存，零 stat 穿透) */
+	extern int OsSwitch_SdmcHas(const char* rel);
+	extern int OsSwitch_RomfsLookup(const char* rel, char* outExact, size_t n);
 	char probeSave[PATH_MAX];
-	snprintf(probeSave, sizeof(probeSave), "%s/%s", gSwitch.savesDir, rel);
-	struct stat st;
-	if(stat(probeSave, &st) == 0)
+	if(OsSwitch_SdmcHas(rel) || strchr(rel, '/') != NULL)
 	{
-		snprintf(out, n, "%s", probeSave);
+		snprintf(probeSave, sizeof(probeSave), "%s/%s", gSwitch.savesDir, rel);
+		struct stat st;
+		if(stat(probeSave, &st) == 0 && (S_ISDIR(st.st_mode) || st.st_size > 0))
+		{
+			snprintf(out, n, "%s", probeSave);
+			return;
+		}
+	}
+
+	/* 2. 资产根目录文件（romfs:/ 或 sdmc 调试目录）统一用内存二分缓存做大小写不敏感匹配，彻底消除逐次 opendir 扫描 */
+	if(gSwitch.exeDir[0])
+	{
+		char exact[256];
+		if(OsSwitch_RomfsLookup(rel, exact, sizeof(exact)))
+			snprintf(out, n, "%s%s", gSwitch.exeDir, exact);
+		else
+			snprintf(out, n, "%s%s", gSwitch.exeDir, rel);
 		return;
 	}
+	struct stat st;
 
 	/* 2. 构造 romfs 路径并进行层级大小写探测 */
 	char cur[PATH_MAX];
@@ -153,16 +184,19 @@ void OsSwitch_Path(const char* win, char* out, size_t n)
 		if(c == 0)
 			continue;
 
-		if(strcmp(comp, ".") != 0 && strcmp(comp, "..") != 0)
-		{
-			char probe[PATH_MAX];
-			snprintf(probe, sizeof(probe), "%s%s", cur, comp);
-			if(stat(probe, &st) != 0)
+			if(strcmp(comp, ".") == 0)
+				continue;
+
+			if(strcmp(comp, "..") != 0)
 			{
-				/* 在当前目录下匹配大小写 */
-				MatchCase(cur, comp);
+				char probe[PATH_MAX];
+				snprintf(probe, sizeof(probe), "%s%s", cur, comp);
+				if(stat(probe, &st) != 0)
+				{
+					/* 在当前目录下匹配大小写 */
+					MatchCase(cur, comp);
+				}
 			}
-		}
 
 		strncat(cur, comp, sizeof(cur) - strlen(cur) - 1);
 		if(*p)

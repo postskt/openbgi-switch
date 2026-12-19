@@ -88,7 +88,7 @@ static int64_t CodePointer(const Dis_t* d, uint32_t v)
 static int EndsFlow(const AsmInsn_t* in)
 {
 	if(in->fam == 0)
-		return in->op == 0x14 || in->op == 0x17 || in->op == 0x12;
+		return in->op == 0x14 || in->op == 0x17;
 	if(in->fam == 0x80)
 		return in->op == 0x45 || in->op == 0x6a || in->op == 0x6b; // exit_thread, quit, reboot
 	return 0;
@@ -139,14 +139,14 @@ static void Follow(Dis_t* d, uint32_t off)
 		d->kind[off] = K_CODE;
 		for(i = off + 1; i < off + in.len; i++)
 			d->kind[i] = K_INSIDE;
-		if(in.targetKind == 1)
+		if(in.targetKind == 1 && in.target < d->size)
 		{
 			// a push_code_off ("06") followed by a call ("16") names a subroutine
 			int isCall = in.fam == 0 && in.op == 0x06 && off + in.len < d->size && d->area[off + in.len] == 0x16;
 			d->label[in.target] |= isCall ? L_CALL : L_JUMP;
 			Push(d, in.target);
 		}
-		else if(in.targetKind == 2)
+		else if(in.targetKind == 2 && in.target < d->size)
 			d->label[in.target] |= L_DATA;
 		if(in.fam == 0 && (in.op == 0x02 || in.op == 0x18))
 		{ // push_i32 / load_abs: a tagged pointer into the code area refers to data

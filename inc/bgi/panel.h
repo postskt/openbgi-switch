@@ -265,6 +265,8 @@ typedef struct PanelInfo // one entry per button, in group order (the "flat inde
 	int group, index;      // the button's group and its index in the group
 	PanelButton_t* button; // its record in the panel's own group tables
 	DispObj_t* virt;       // the virtual hit object; NULL without a bitmap
+	int hasNavRect;        // navigation rect retained even when SpriteIsDrawn == 0
+	int32_t navL, navT, navR, navB;
 } PanelInfo_t;
 
 typedef struct PanelEvent // a queued event: what "90 BF" reads (the messages are listed in panel.c)
@@ -375,6 +377,12 @@ int SubObj_GetCursor(int32_t out[6], uint32_t id);                              
 int SubObj_GetGroup(int32_t* out, uint32_t id);                                              // "90 BD": the current group (-1 none); 1 when id is a panel
 int SubObj_GetSelections(int32_t* out, uint32_t id);                                         // "90 BE": ButtonPanel_GetSelections; 1 when id is a panel
 int SubObj_PopEvent(uint32_t out[3], uint32_t id);                                           // "90 BF": ButtonPanel_PopEvent (zeros for an empty queue); 1 when id is a panel
+int Panel_IsMenuMode(void);
+int Panel_TriggerQuickbarIdx(int idxFromLeft);
+void Panel_SetAdvBarHighlight(int btnIdx);
+int Panel_MoveFocusDir(int dx, int dy, int curX, int curY, int* outX, int* outY);
+int Panel_EnsureFocusPos(int curX, int curY, int* outX, int* outY);
+int Panel_TriggerFocusedClick(int curX, int curY);
 int Panel_Draw(uint32_t h, const void* desc, struct Thread* t);                              // "90 B6": 0 ok / 1 no such window / 2 / 3 as CopyDesc
 int SprPanel_Draw(uint32_t h, const void* desc, struct Thread* t);                           // "90 B7": the same results
 

@@ -20,6 +20,7 @@
 #include "bgi/json.h"
 #include "bgi/os.h"
 #include "bgi/engine.h" // PRODUCT_NAME_DEFAULT
+#include "bgi/strutil.h" // Text_SetEncoding, TEXT_GBK
 
 // ---- the profiles --------------------------------------------------------------
 
@@ -66,6 +67,8 @@ static const EngineProfile_t kDefaultProfiles[GEN_COUNT] = {
 	{"1.662", GEN_1_662, 172, LAYOUT_D, BOOT_C},
 	{"1.667", GEN_1_667, 172, LAYOUT_D, BOOT_C},
 	{"1.669", GEN_1_669, 172, LAYOUT_D, BOOT_C},
+	{"1.670", GEN_1_670, 172, LAYOUT_D, BOOT_C},
+	{"1.687", GEN_1_687, 172, LAYOUT_D, BOOT_C},
 };
 
 /* the profiles in use: the built-in ones, or those of games.json (the
@@ -151,6 +154,7 @@ typedef struct GameEntry
 	char* name;      // the name the launcher shows, NULL for `product`
 	char* directory; // where the launcher found it (a native path as UTF-8), NULL when not recorded
 	char* options;   // the launcher's extra command-line options, NULL for none
+	char* text;      // the script text encoding ("gbk" for the Chinese-patched games), NULL for the engine default
 } GameEntry_t;
 static GameEntry_t* gGames; // the entries of games.json in file order
 static int gGameCount;
@@ -194,6 +198,8 @@ static const struct
 	{"Yumahorome", "1.662", NULL},
 	{"ArcanaAlchemia", "1.667", NULL},
 	{"HarukaAonoHanayomeni", "1.669", NULL},
+	{"AmairoChocolate2ML", "1.669", NULL},
+	{"TriplePairing", "1.687", NULL},
 };
 
 const char* Engine_ProductName(void)
@@ -218,6 +224,7 @@ static void GamesClear(void)
 		BGI_Free(gGames[i].name);
 		BGI_Free(gGames[i].directory);
 		BGI_Free(gGames[i].options);
+		BGI_Free(gGames[i].text);
 	}
 	BGI_Free(gGames);
 	gGames = NULL;
@@ -469,6 +476,10 @@ int Engine_LoadGamesJson(const char* path)
 		gGames[k].name = Dup(Json_String(e, "name", NULL));
 		gGames[k].directory = Dup(directory);
 		gGames[k].options = Dup(Json_String(e, "options", NULL));
+		const char* txt = Json_String(e, "text", NULL);
+		if(!txt)
+			txt = Json_String(e, "encoding", NULL);
+		gGames[k].text = Dup(txt);
 	}
 	Json_Free(root);
 	MergeDefaults();
@@ -618,6 +629,8 @@ char* Engine_FormatGamesJson(size_t* len)
 			OutField(&o, "directory", g->directory, &first);
 		if(g->options)
 			OutField(&o, "options", g->options, &first);
+		if(g->text)
+			OutField(&o, "text", g->text, &first);
 		OutPut(&o, i + 1 < gGameCount ? " },\n" : " }\n");
 	}
 	OutPut(&o, "\t]\n}\n");
@@ -683,6 +696,18 @@ const char* Engine_DetectGame(const uint8_t* ipl, size_t size)
 		return NULL;
 	}
 	Engine_SetProductName(gGames[best].product ? gGames[best].product : gGames[best].match);
+	// the script text encoding of a game whose scripts are not in the engine's own ("gbk": the Chinese patches)
+	if(gGames[best].text)
+	{
+		const char* txt = gGames[best].text;
+		int mode = (strcmp(txt, "gbk") == 0 || strcmp(txt, "cp936") == 0) ? TEXT_GBK
+				 : (strcmp(txt, "utf8") == 0 || strcmp(txt, "utf-8") == 0) ? TEXT_UTF8
+																		   : TEXT_SJIS;
+		Text_SetEncoding(mode);
+		fprintf(stderr, "bgi: script text encoding \"%s\" (games.json)\n", txt);
+	}
+	// the entry's own options ("--no-disc-check" and friends)
+	Engine_ApplyOptions(gGames[best].options);
 	return gGames[best].profile;
 }
 

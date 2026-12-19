@@ -26,6 +26,9 @@
  */
 #include <math.h>
 #include "bgi/gfx/bitmap.h"
+#if defined(__SWITCH__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // pack a lane to a byte with unsigned saturation (packuswb)
 static inline uint8_t Sat8(int v)
@@ -495,9 +498,307 @@ static void Xform_Blend2(Bmp_t* dst, const XformMap_t* m, const Bmp_t* src, int 
  * picture outright, outside pixels black) and ARGB32 sources by their
  * alpha and level.  0 ok, 0x13 a zero scale; a level of 0x100 or more, or
  * other modes, draw nothing. */
+#ifdef __SWITCH__
+#include "fade.h"
+// Intersect [lo,hi) with pixels for which 0 <= origin+i*step < limit.
+static inline void ClipAxis(int64_t origin,int64_t step,int64_t limit,int* lo,int* hi)
+{
+    if(step<0) {origin=limit-1-origin;step=-step;}
+    if(!step) {if(origin<0 || origin>=limit) *hi=0;return;}
+    if(origin<0) {
+        int64_t skip=(-origin+step-1)/step;
+        if(skip>*lo) *lo=skip>*hi?*hi:(int)skip;
+    }
+    if(origin>=limit) {*hi=0;return;}
+    if(origin+(*hi-1)*step>=limit) *hi=(int)((limit-1-origin)/step+1);
+}
+
+typedef struct {
+    Bmp_t* dst;
+    const Bmp_t *a,*b;
+    XformMap_t map;
+    unsigned ratio,level;
+    int copy;
+} SampleCtx;
+
+static void SampleRows(int first,int last,void* arg)
+{
+    const SampleCtx* c=arg;
+    const XformMap_t* m=&c->map;
+    const Bmp_t *a=c->a,*b=c->b;
+    int alpha=a->mode==PM_ARGB32, width=c->dst->w;
+    unsigned inv=256-c->level;
+    for(int j=first;j<last;j++) {
+        int64_t x=(int64_t)m->startX+(int64_t)j*m->rowX;
+        int64_t y=(int64_t)m->startY+(int64_t)j*m->rowY;
+        uint32_t* d=(uint32_t*)ROW(c->dst,j);
+        int lo=0,hi=width;
+        ClipAxis(x,m->colX,(int64_t)a->w<<16,&lo,&hi);
+        ClipAxis(y,m->colY,(int64_t)a->h<<16,&lo,&hi);
+        if(lo>=hi) {lo=hi=width;}
+        if(c->copy || (!alpha && !c->level)) {
+            if(lo) memset(d,0,(size_t)lo*4);
+            if(hi<width) memset(d+hi,0,(size_t)(width-hi)*4);
+        } else if(!alpha) {
+            for(int i=0;i<width;i++) {
+                if(i>=lo && i<hi) continue;
+                d[i]=(d[i]&0xff000000u)|(FadeLanes(0,d[i],inv)&0xffffff);
+            }
+        }
+        x+=(int64_t)lo*m->colX;y+=(int64_t)lo*m->colY;
+        for(int i=lo;i<hi;i++,x+=m->colX,y+=m->colY) {
+            int sx=(int)(x>>16),sy=(int)(y>>16);
+            uint32_t v=PIX32(a,sx,sy);
+            if(b) {
+                uint32_t v2=PIX32(b,sx,sy);
+                if(alpha && !c->copy && !((v|v2)>>24)) continue;
+                v=FadePixel(v,v2,c->ratio,alpha);
+            }
+            if(c->copy || (!alpha && !c->level)) {d[i]=v;continue;}
+            unsigned weight=inv;
+            if(alpha) {
+                unsigned coverage=v>>25;
+                if(!coverage) continue;
+                weight=(!c->level && coverage==127)?256:((coverage*inv)>>8)*2;
+            }
+            d[i]=(d[i]&0xff000000u)|(FadeLanes(v,d[i],weight)&0xffffff);
+        }
+    }
+}
+
+void Blit_SamplePair(Bmp_t* dst,const Bmp_t* a,const Bmp_t* b,int ratio,
+    int x,int y,int cx,int cy,int angle,int sx,int sy,int level,int copy)
+{
+    if(!sx || !sy || (unsigned)level>=256) {
+        if(copy) Bmp_Clear(dst,NULL);
+        return;
+    }
+    SampleCtx c={dst,a,b,{0},ratio<0?0:ratio>256?256:(unsigned)ratio,(unsigned)level,copy};
+    Xform_Setup(&c.map,x,y,cx,cy,angle,sx,sy);
+    extern void OsSwitch_ParallelFor(int,void (*)(int,int,void*),void*);
+    if(dst->h>=96 && (int64_t)dst->w*dst->h>=65536)
+        OsSwitch_ParallelFor(dst->h,SampleRows,&c);
+    else SampleRows(0,dst->h,&c);
+}
+
+typedef struct XformParCtx
+{
+	Bmp_t* dst;
+	const Bmp_t* src;
+	const XformMap_t* m;
+	int level;
+	int kind; /* 0=RGB32_copy, 1=RGB32_blend, 2=ARGB32_blend, 3=XformCopy_nearest */
+} XformParCtx_t;
+
+#ifdef __aarch64__
+static inline int Empty16(const uint32_t *p)
+{
+    uint32x4_t a=vorrq_u32(vld1q_u32(p),vld1q_u32(p+4));
+    uint32x4_t b=vorrq_u32(vld1q_u32(p+8),vld1q_u32(p+12));
+    return vmaxvq_u32(vorrq_u32(a,b))<0x02000000u;
+}
+#endif
+static void Xform_RowWorker(int yStart, int yEnd, void* arg)
+{
+	const XformParCtx_t* c = (const XformParCtx_t*)arg;
+	Bmp_t* dst = c->dst;
+	const Bmp_t* src = c->src;
+	const XformMap_t* m = c->m;
+	int level = c->level;
+	int inv = 0x100 - level;
+	int sw = src->w, sh = src->h, dw = dst->w;
+	int axisAligned = (m->colY == 0 && m->rowX == 0);
+
+	if(!axisAligned) {
+        SampleCtx sample={dst,src,NULL,*m,0,(unsigned)level,c->kind==3};
+        SampleRows(yStart,yEnd,&sample);
+        return;
+    }
+    for(int j = yStart; j < yEnd; j++)
+	{
+		uint32_t* d = (uint32_t*)ROW(dst, j);
+		int32_t rx = (int32_t)((int64_t)m->startX + (int64_t)m->rowX * j);
+		int64_t ry = (int64_t)m->startY + (int64_t)m->rowY * j;
+
+		
+		{
+			int64_t sy = ry >> 16;
+			if((uint32_t)sy >= (uint32_t)sh)
+			{
+				if(c->kind == 0 || c->kind == 3)
+					memset(d, 0, (size_t)dw * 4);
+				else if(c->kind == 1)
+				{
+					for(int i = 0; i < dw; i++)
+					{
+						uint32_t dv = d[i];
+						uint32_t b = ((dv & 0xffu) * (uint32_t)level) >> 8;
+						uint32_t g = (((dv >> 8) & 0xffu) * (uint32_t)level) >> 8;
+						uint32_t r = (((dv >> 16) & 0xffu) * (uint32_t)level) >> 8;
+						d[i] = (dv & 0xff000000u) | b | (g << 8) | (r << 16);
+					}
+				}
+				continue;
+			}
+			const uint32_t* srow = (const uint32_t*)ROW(src, sy);
+			int64_t px = rx;
+			int32_t colX = m->colX;
+			if(c->kind == 0 || c->kind == 3)
+			{
+				for(int i = 0; i < dw; i++, px += colX)
+				{
+					int64_t sx = px >> 16;
+					d[i] = ((uint32_t)sx < (uint32_t)sw) ? srow[sx] : 0u;
+				}
+			}
+			else if(c->kind == 1)
+			{
+				for(int i = 0; i < dw; i++, px += colX)
+				{
+					int64_t sx = px >> 16;
+					uint32_t sv = ((uint32_t)sx < (uint32_t)sw) ? srow[sx] : 0u;
+					uint32_t dv = d[i];
+					int b = (int)(dv & 0xffu) + ((((int)(sv & 0xffu) - (int)(dv & 0xffu)) * inv) >> 8);
+					int g = (int)((dv >> 8) & 0xffu) + ((((int)((sv >> 8) & 0xffu) - (int)((dv >> 8) & 0xffu)) * inv) >> 8);
+					int r = (int)((dv >> 16) & 0xffu) + ((((int)((sv >> 16) & 0xffu) - (int)((dv >> 16) & 0xffu)) * inv) >> 8);
+					d[i] = (dv & 0xff000000u) | (uint32_t)Sat8(b) | ((uint32_t)Sat8(g) << 8) | ((uint32_t)Sat8(r) << 16);
+				}
+			}
+			else /* kind == 2: ARGB32_blend */
+			{
+				int iStart=0,iEnd=dw;
+                ClipAxis(rx,colX,(int64_t)sw<<16,&iStart,&iEnd);
+                if(iStart>=iEnd) continue;
+                px=(int64_t)rx+(int64_t)iStart*colX;
+#ifdef __aarch64__
+                // Transparent margins are common on full-canvas expression layers.
+                // Read only the source range touched by this clipped row.
+                if(colX>0 && colX<=3*65536 && iEnd-iStart>=32) {
+                    int left=px>>16,right=1+(((int64_t)rx+(int64_t)(iEnd-1)*colX)>>16);
+                    while(right-left>=16 && Empty16(srow+left)) left+=16;
+                    while(right-left>=16 && Empty16(srow+right-16)) right-=16;
+                    ClipAxis((int64_t)rx-((int64_t)left<<16),colX,(int64_t)(right-left)<<16,&iStart,&iEnd);
+                    if(iStart>=iEnd) continue;
+                    px=(int64_t)rx+(int64_t)iStart*colX;
+                }
+#endif
+#if defined(__aarch64__)
+				if(colX == 0x10000 && iStart < iEnd)
+				{
+					int sx0 = px >> 16;
+					int n = iEnd - iStart;
+					if(sx0 >= 0 && sx0 + n <= sw)
+					{
+						const uint32_t* sp = srow + sx0;
+						uint32_t* dp = d + iStart;
+						int i = 0;
+						uint32x4_t alphaMask = vdupq_n_u32(0xfe000000u);
+						for(; i + 8 <= n; i += 8)
+						{
+							uint32x4_t sv4a = vld1q_u32(sp + i);
+							uint32x4_t sv4b = vld1q_u32(sp + i + 4);
+							uint32x4_t amA = vandq_u32(sv4a, alphaMask);
+							uint32x4_t amB = vandq_u32(sv4b, alphaMask);
+							if(vmaxvq_u32(vorrq_u32(amA, amB)) == 0)
+								continue;
+							if(level == 0 && vminvq_u32(vandq_u32(amA, amB)) == 0xfe000000u)
+							{
+								uint32x4_t dv4a = vld1q_u32(dp + i);
+								uint32x4_t dv4b = vld1q_u32(dp + i + 4);
+								vst1q_u32(dp + i, vorrq_u32(vandq_u32(dv4a, vdupq_n_u32(0xff000000u)), vandq_u32(sv4a, vdupq_n_u32(0x00ffffffu))));
+								vst1q_u32(dp + i + 4, vorrq_u32(vandq_u32(dv4b, vdupq_n_u32(0xff000000u)), vandq_u32(sv4b, vdupq_n_u32(0x00ffffffu))));
+								continue;
+							}
+							uint8x8x4_t s4 = vld4_u8((const uint8_t*)(sp + i));
+							uint8x8x4_t d4 = vld4_u8((const uint8_t*)(dp + i));
+							uint16x8_t a7 = vmovl_u8(vshr_n_u8(s4.val[3], 1));
+							int16x8_t w = vreinterpretq_s16_u16(vshrq_n_u16(vmulq_n_u16(a7, (uint16_t)inv), 8));
+							int16x8_t sb = vreinterpretq_s16_u16(vmovl_u8(s4.val[0]));
+							int16x8_t sg = vreinterpretq_s16_u16(vmovl_u8(s4.val[1]));
+							int16x8_t sr = vreinterpretq_s16_u16(vmovl_u8(s4.val[2]));
+							int16x8_t db = vreinterpretq_s16_u16(vmovl_u8(d4.val[0]));
+							int16x8_t dg = vreinterpretq_s16_u16(vmovl_u8(d4.val[1]));
+							int16x8_t dr = vreinterpretq_s16_u16(vmovl_u8(d4.val[2]));
+							int16x8_t ob = vaddq_s16(db, vshrq_n_s16(vmulq_s16(vsubq_s16(sb, db), w), 7));
+							int16x8_t og = vaddq_s16(dg, vshrq_n_s16(vmulq_s16(vsubq_s16(sg, dg), w), 7));
+							int16x8_t or_ = vaddq_s16(dr, vshrq_n_s16(vmulq_s16(vsubq_s16(sr, dr), w), 7));
+							uint8x8x4_t out4;
+							out4.val[0] = vqmovun_s16(ob);
+							out4.val[1] = vqmovun_s16(og);
+							out4.val[2] = vqmovun_s16(or_);
+							if(level==0) {
+                                uint8x8_t opaque=vcge_u8(s4.val[3],vdup_n_u8(254));
+                                for(int lane=0;lane<3;lane++)
+                                    out4.val[lane]=vbsl_u8(opaque,s4.val[lane],out4.val[lane]);
+                            }
+                            out4.val[3] = d4.val[3];
+							vst4_u8((uint8_t*)(dp + i), out4);
+						}
+						for(; i < n; i++)
+						{
+							uint32_t sv = sp[i];
+							int a7 = (int)(sv >> 25);
+							if(!a7) continue;
+							if(level == 0 && a7 >= 127)
+							{
+								dp[i] = (dp[i] & 0xff000000u) | (sv & 0x00ffffffu);
+								continue;
+							}
+							int w = (a7 * inv) >> 8;
+							uint32_t dv = dp[i];
+							int b = (int)(dv & 0xffu) + (((int)(sv & 0xffu) - (int)(dv & 0xffu)) * w >> 7);
+							int g = (int)((dv >> 8) & 0xffu) + (((int)((sv >> 8) & 0xffu) - (int)((dv >> 8) & 0xffu)) * w >> 7);
+							int r = (int)((dv >> 16) & 0xffu) + (((int)((sv >> 16) & 0xffu) - (int)((dv >> 16) & 0xffu)) * w >> 7);
+							dp[i] = (dv & 0xff000000u) | (uint32_t)(b & 0xff) | ((uint32_t)(g & 0xff) << 8) | ((uint32_t)(r & 0xff) << 16);
+						}
+						continue;
+					}
+				}
+#endif
+				// Gather four scaled pixels. Skip destination traffic for transparent
+                // groups, and avoid interpolation for fully covered spans.
+                if(colX!=65536 && !level) {
+                    int64_t step=colX;
+                    for(;iStart+4<=iEnd;iStart+=4,px+=step*4) {
+                        uint32_t a=srow[px>>16],b=srow[(px+step)>>16],
+                                 u=srow[(px+step*2)>>16],v=srow[(px+step*3)>>16];
+                        if((a|b|u|v)<0x02000000u) continue;
+                        uint32_t *out=d+iStart;
+                        if((a&b&u&v)>=0xfe000000u) {
+                            out[0]=(out[0]&0xff000000u)|(a&0xffffff);
+                            out[1]=(out[1]&0xff000000u)|(b&0xffffff);
+                            out[2]=(out[2]&0xff000000u)|(u&0xffffff);
+                            out[3]=(out[3]&0xff000000u)|(v&0xffffff);
+                        } else {
+                            uint32_t group[4]={a,b,u,v};
+                            for(int k=0;k<4;k++) {
+                                unsigned w=group[k]>>25;
+                                if(w) out[k]=(out[k]&0xff000000u)|(FadeLanes(group[k],out[k],w==127?256:w*2)&0xffffff);
+                            }
+                        }
+                    }
+                }
+                for(int i = iStart; i < iEnd; i++, px += colX)
+				{
+					uint32_t sv=srow[px>>16];
+                    unsigned a=sv>>25;
+                    if(!a) continue;
+                    unsigned weight=(!level && a==127)?256:((a*inv)>>8)*2;
+                    uint32_t dv=d[i];
+                    d[i]=(dv&0xff000000u)|(FadeLanes(sv,dv,weight)&0xffffff);
+				}
+			}
+		}
+	}
+}
+#endif
+
 int Blit_Xform(Bmp_t* dst, int32_t x16, int32_t y16, const Bmp_t* src, int32_t cx16, int32_t cy16,
 	int32_t angle, int32_t sx, int32_t sy, int level, int smooth)
 {
+#ifdef __SWITCH__
+	smooth = 0;
+#endif
 	Bmp_t view;
 	XformMap_t m;
 	if(sx == 0 || sy == 0)
@@ -512,6 +813,27 @@ int Blit_Xform(Bmp_t* dst, int32_t x16, int32_t y16, const Bmp_t* src, int32_t c
 	if((uint32_t)level >= 0x100u) // fully transparent: nothing
 		return 0;
 	Xform_Setup(&m, x16, y16, cx16, cy16, angle, sx, sy);
+#ifdef __SWITCH__
+	if(src->mode == PM_RGB32 || src->mode == PM_ARGB32)
+	{
+		XformParCtx_t ctx;
+		ctx.dst = dst;
+		ctx.src = src;
+		ctx.m = &m;
+		ctx.level = level;
+		ctx.kind = (src->mode == PM_ARGB32) ? 2 : (level == 0 ? 0 : 1);
+		if(dst->h >= 48)
+		{
+			extern void OsSwitch_ParallelFor(int count, void (*fn)(int, int, void*), void* ctx);
+			OsSwitch_ParallelFor(dst->h, Xform_RowWorker, &ctx);
+		}
+		else
+		{
+			Xform_RowWorker(0, dst->h, &ctx);
+		}
+		return 0;
+	}
+#endif
 	if(src->mode == PM_RGB32)
 	{
 		// level 0 is a plain (unblended) write of the transformed picture
@@ -587,6 +909,9 @@ static void Copy32_Level(Bmp_t* dst, const Bmp_t* src, int level)
 int Blit_XformCopy(Bmp_t* dst, int32_t x16, int32_t y16, const Bmp_t* src, int32_t cx16, int32_t cy16,
 	int32_t angle, int32_t sx, int32_t sy, int level, int smooth)
 {
+#ifdef __SWITCH__
+	smooth = 0;
+#endif
 	Bmp_t view;
 	XformMap_t m;
 	XformPos_t rowStart, p;
@@ -609,32 +934,67 @@ int Blit_XformCopy(Bmp_t* dst, int32_t x16, int32_t y16, const Bmp_t* src, int32
 		return 0;
 	}
 	Xform_Setup(&m, x16, y16, cx16, cy16, angle, sx, sy);
-	XFORM_ROWS(m, dst)
+#ifdef __SWITCH__
+	if(!level)
 	{
-		uint32_t* d = (uint32_t*)ROW(dst, j);
-		XFORM_COLS(m, dst)
+		XformParCtx_t ctx;
+		ctx.dst = dst;
+		ctx.src = src;
+		ctx.m = &m;
+		ctx.level = 0;
+		ctx.kind = 3;
+		if(dst->h >= 48)
 		{
-			int s[4];
-			if(smooth)
+			extern void OsSwitch_ParallelFor(int count, void (*fn)(int, int, void*), void* ctx);
+			OsSwitch_ParallelFor(dst->h, Xform_RowWorker, &ctx);
+		}
+		else
+		{
+			Xform_RowWorker(0, dst->h, &ctx);
+		}
+		return 0;
+	}
+#endif
+	if(!smooth && !level)
+	{
+		XFORM_ROWS(m, dst)
+		{
+			uint32_t* d = (uint32_t*)ROW(dst, j);
+			XFORM_COLS(m, dst)
 			{
-				Xform_Sample(src, p, s);
+				Xform_Nearest(src, p, &d[i]);
 			}
-			else
+		}
+	}
+	else
+	{
+		XFORM_ROWS(m, dst)
+		{
+			uint32_t* d = (uint32_t*)ROW(dst, j);
+			XFORM_COLS(m, dst)
 			{
-				uint32_t sv;
-				Xform_Nearest(src, p, &sv);
-				s[0] = (int)(sv & 0xff);
-				s[1] = (int)((sv >> 8) & 0xff);
-				s[2] = (int)((sv >> 16) & 0xff);
-				s[3] = (int)(sv >> 24);
+				int s[4];
+				if(smooth)
+				{
+					Xform_Sample(src, p, s);
+				}
+				else
+				{
+					uint32_t sv;
+					Xform_Nearest(src, p, &sv);
+					s[0] = (int)(sv & 0xff);
+					s[1] = (int)((sv >> 8) & 0xff);
+					s[2] = (int)((sv >> 16) & 0xff);
+					s[3] = (int)(sv >> 24);
+				}
+				if(level)
+				{ // colour * inv >> 8, alpha unchanged
+					s[0] = (s[0] * inv) >> 8;
+					s[1] = (s[1] * inv) >> 8;
+					s[2] = (s[2] * inv) >> 8;
+				}
+				d[i] = (uint32_t)Sat8(s[0]) | (uint32_t)Sat8(s[1]) << 8 | (uint32_t)Sat8(s[2]) << 16 | (uint32_t)Sat8(s[3]) << 24;
 			}
-			if(level)
-			{ // colour * inv >> 8, alpha unchanged
-				s[0] = (s[0] * inv) >> 8;
-				s[1] = (s[1] * inv) >> 8;
-				s[2] = (s[2] * inv) >> 8;
-			}
-			d[i] = (uint32_t)Sat8(s[0]) | (uint32_t)Sat8(s[1]) << 8 | (uint32_t)Sat8(s[2]) << 16 | (uint32_t)Sat8(s[3]) << 24;
 		}
 	}
 	return 0;

@@ -174,6 +174,7 @@ int Gfx_ObjGetParam(Gfx_t* g, uint32_t h, int no, int32_t* out)
 	r = (uint32_t)o->vt->getParam(o, no, out);
 	if(r == 0)
 		return 0;
+	fprintf(stderr, "[GETPARAM] h=%u class=%d no=%d r=%u\n", h, (int)o->classOrder, no, r);
 	return r == 0xffff0001u ? 5 : 0xfe;
 }
 
@@ -274,7 +275,10 @@ int Gfx_ObjSetParam(Gfx_t* g, uint32_t h, int no, int a, int b)
 	InvalidateIfVisible(o);
 	r = (uint32_t)o->vt->setParam(o, no, a, b);
 	if(r != 0)
+	{
+		fprintf(stderr, "[PARAM] h=%u class=%d no=%d a=%d b=%d r=%u\n", h, (int)o->classOrder, no, a, b, r);
 		return r == 0xffff0001u ? 5 : 0xfe;
+	}
 	InvalidateIfVisible(o);
 	return 0;
 }

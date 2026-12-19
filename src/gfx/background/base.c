@@ -117,14 +117,14 @@ int Bmp_IsScreenVectorMap(const Bmp_t* b)
 	return b->w == back.w && b->h == back.h;
 }
 
-// a vector + distance map (mode 6) of the screen's size
+// a vector + distance map (mode 6) covering at least the screen's size
 int Bmp_IsScreenVecDist(const Bmp_t* b)
 {
 	Bmp_t back;
 	if(b->mode != 6)
 		return 0;
 	Gfx_GetBackBmp(&back);
-	return b->w == back.w && b->h == back.h;
+	return b->w >= back.w && b->h >= back.h;
 }
 
 void Background_NopSetPos(DispObj_t* o, int x, int y)

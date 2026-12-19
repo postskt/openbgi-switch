@@ -55,6 +55,7 @@ extern int32_t gGlyphCount;    // cells in the sheet (0: no sheet)
 extern int32_t gGlyphCellW;    // width of one cell in pixels
 extern int32_t gTextItemCount; // "waiting" cursor animation frames
 extern Bmp_t* gTextItems;      // gTextItemCount screen bitmaps
+extern int gTextCursorSet;     // 1 once the script set the cursor pictures ("90 98"), even as none
 
 int Text_SetGlyphSheet(int count, int bmp);                                // "90 9E": 0 / 0x8000000n
 void Text_FreeGlyphSheet(void);                                            // (also drops the "92 98" pictures)

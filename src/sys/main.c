@@ -45,8 +45,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int show)
  * "VN/[August] Fortune Arterial", Do not use mutex.) in double quotes
  * unless it already is in them.  Arguments that do not fit the buffer are
  * dropped. */
+#ifdef __SWITCH__
+#include <stdio.h>
+static void BootLog(const char* msg)
+{
+	FILE* fp = ((FILE*)0);
+	if(fp)
+	{
+		fprintf(fp, "%s\n", msg);
+		fflush(fp);
+		fclose(fp);
+	}
+}
+#else
+#define BootLog(msg) ((void)0)
+#endif
+
 int main(int argc, char** argv)
 {
+	BootLog("[main] enter");
 	char cmdLine[0x1000];
 	size_t len = 0;
 	int i, r;
@@ -69,10 +86,17 @@ int main(int argc, char** argv)
 		cmdLine[len] = 0;
 	}
 	OS_SetArgv0(argv[0]);
+	BootLog("[main] calling OS_Init");
 	if(!OS_Init())
+	{
+		BootLog("[main] OS_Init failed");
 		return -1;
+	}
+	BootLog("[main] OS_Init ok, calling Engine_Main");
 	r = Engine_Main(cmdLine);
+	BootLog("[main] Engine_Main returned");
 	OS_Shutdown();
+	BootLog("[main] OS_Shutdown done");
 	return r;
 }
 

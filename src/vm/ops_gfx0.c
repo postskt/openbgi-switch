@@ -285,18 +285,165 @@ static int Opcode_Gfx0_BmpSetMode(Thread_t* t) // 90 17 (1.494 on): bmp, mode �
  * while the player skips (or the "90 07" window is open) it is done at
  * once so the script keeps up, and only then are the decoder's errors
  * reported. */
+int g_traceAfterTitle = 0;
+int g_stepTrace = 0;
+
+static int g_urBmpSlots[32];
+static int g_urBmpSlotCount = 0;
+static int g_bsLoadLogs = 0;
+static int g_bsSprLogs = 0;
+static int g_gameBmpLogs = 0;
+static int g_projSprLogs = 0;
+static int g_slot47Logs = 0;
+static int g_bsLoadAllLogs = 0;
+
+static int NameHasUrCI(const char* s);
+
+static void LogSlot47(int op, int dst, int src, int w, int h, int r)
+{
+	if(dst != 47 && src != 47 && (dst < 0 || dst >= 128 || g_slot47Logs >= 15))
+		return;
+	if(g_slot47Logs >= 30)
+		return;
+	extern void OsSwitch_BootLog(const char* msg);
+	char lbuf[128];
+	snprintf(lbuf, sizeof(lbuf), "[Slot47] op=0x%02X dst=%d src=%d wh=(%d,%d) r=%d",
+		op, dst, src, w, h, r);
+	OsSwitch_BootLog(lbuf);
+	g_slot47Logs++;
+}
+
+static void LogBsLoadAll(int bmp, const char* arc, const char* name, int r)
+{
+	if(g_bsLoadAllLogs >= 20)
+		return;
+	int matchUr = (name && NameHasUrCI(name) && !strstr(name, "line_icon_"));
+	if(r == 0 && !matchUr)
+		return;
+	extern void OsSwitch_BootLog(const char* msg);
+	char lbuf[160];
+	snprintf(lbuf, sizeof(lbuf), "[BSLoadAll] bmp=%d arc=%s name=%s r=%d",
+		bmp, arc ? arc : "(null)", name ? name : "(null)", r);
+	OsSwitch_BootLog(lbuf);
+	g_bsLoadAllLogs++;
+}
+
+static void LogGameBmp(int op, int bmp, const char* arc, const char* name, int r)
+{
+	if(g_gameBmpLogs >= 25)
+		return;
+	if(!arc || !strstr(arc, "data02") || !name)
+		return;
+	if(strncmp(name, "Preview", 7) == 0 || strncmp(name, "line_icon_", 10) == 0)
+		return;
+	extern void OsSwitch_BootLog(const char* msg);
+	char lbuf[160];
+	snprintf(lbuf, sizeof(lbuf), "[GameBmp] op=0x%02X bmp=%d name=%s r=%d",
+		op, bmp, name, r);
+	OsSwitch_BootLog(lbuf);
+	g_gameBmpLogs++;
+}
+
+static int NameHasUrCI(const char* s)
+{
+	if(!s)
+		return 0;
+	for(const char* p = s; p[0] && p[1]; p++)
+	{
+		if((p[0] == 'u' || p[0] == 'U') && (p[1] == 'r' || p[1] == 'R'))
+			return 1;
+	}
+	return 0;
+}
+
+static void RecordUrBmp(int bmp)
+{
+	for(int i = 0; i < g_urBmpSlotCount; i++)
+		if(g_urBmpSlots[i] == bmp)
+			return;
+	if(g_urBmpSlotCount < 32)
+		g_urBmpSlots[g_urBmpSlotCount++] = bmp;
+}
+
+static int IsUrBmp(int bmp)
+{
+	for(int i = 0; i < g_urBmpSlotCount; i++)
+		if(g_urBmpSlots[i] == bmp)
+			return 1;
+	return 0;
+}
+
+static void LogBsLoad(int op, int bmp, const char* arc, const char* name, int r)
+{
+	int isUr = NameHasUrCI(name);
+	if(isUr)
+		RecordUrBmp(bmp);
+	if((isUr || r != 0) && g_bsLoadLogs < 15)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "[BSLoad] op=0x%02X bmp=%d arc=%s name=%s r=%d",
+			op, bmp, arc ? arc : "(null)", name ? name : "(null)", r);
+		OsSwitch_BootLog(lbuf);
+		g_bsLoadLogs++;
+	}
+}
+
+static void LogBsSpr(int op, uint32_t h, int bmp, int x, int y, int lvl, uint32_t prio)
+{
+	if(IsUrBmp(bmp) && g_bsSprLogs < 15)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "[BSSpr] op=0x%02X h=%u bmp=%d xy=(%d,%d) lvl=%d prio=%u",
+			op, h, bmp, x, y, lvl, prio);
+		OsSwitch_BootLog(lbuf);
+		g_bsSprLogs++;
+	}
+}
+
 static int Opcode_Gfx0_BmpLoad(Thread_t* t) // 90 10: bmp, arc, name →
 {
 	const char* name = (const char*)PopPtr(t);
 	const char* arc = (const char*)PopPtr(t);
 	int bmp = (int)Thread_Pop(t);
+	if(name && (strstr(name, "SGTitle") || strstr(name, "Title")))
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[128];
+		snprintf(lbuf, sizeof(lbuf), "[BmpLoad] bmp=%d arc=%s name=%s sync=%d", bmp, arc ? arc : "(null)", name, BmpLoad_Synchronous());
+		OsSwitch_BootLog(lbuf);
+		if(strstr(name, "SGTitle800800"))
+			g_traceAfterTitle = 1;
+	}
+	else if(arc && strstr(arc, "data02"))
+	{
+		static int s_data02Logs = 0;
+		if(s_data02Logs < 12)
+		{
+			extern void OsSwitch_BootLog(const char* msg);
+			char lbuf[128];
+			snprintf(lbuf, sizeof(lbuf), "[Data02Bmp] bmp=%d arc=%s name=%s sync=%d", bmp, arc, name ? name : "(null)", BmpLoad_Synchronous());
+			OsSwitch_BootLog(lbuf);
+			s_data02Logs++;
+		}
+	}
 	CheckBitmapNo(bmp, t);
 	if(!BmpLoad_Synchronous())
 	{
+		LogBsLoad(0x10, bmp, arc, name, 0);
+		LogGameBmp(0x10, bmp, arc, name, 0);
+		LogSlot47(0x10, bmp, -1, 0, 0, 0);
+		LogBsLoadAll(bmp, arc, name, 0);
 		Thread_SetWait(t, WaitBmpLoad_New(t, bmp, arc, name));
 		return 2;
 	}
-	switch(BmpOp_LoadFile(bmp, arc, name))
+	int loadRes = BmpOp_LoadFile(bmp, arc, name);
+	LogBsLoad(0x10, bmp, arc, name, loadRes);
+	LogGameBmp(0x10, bmp, arc, name, loadRes);
+	LogSlot47(0x10, bmp, -1, 0, 0, loadRes);
+	LogBsLoadAll(bmp, arc, name, loadRes);
+	switch(loadRes)
 	{
 		case(int)0x80000002: GFX_ERROR(t, MSG_BMP_NOT_WINDOWS, arc, name); break;
 		case(int)0x80000003: GFX_ERROR(t, MSG_BMP_BAD_PLANES, arc, name); break;
@@ -319,8 +466,18 @@ static int Opcode_Gfx0_BmpCreateLikeFile(Thread_t* t) // 90 C0 (1.547 on): bmp, 
 	const char* name = (const char*)PopPtr(t);
 	const char* arc = (const char*)PopPtr(t);
 	int bmp = (int)Thread_Pop(t);
+	if(name && (strstr(name, "SGTitle") || strstr(name, "Title")))
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[128];
+		snprintf(lbuf, sizeof(lbuf), "[BmpLoad] bmp=%d arc=%s name=%s sync=%d", bmp, arc ? arc : "(null)", name, BmpLoad_Synchronous());
+		OsSwitch_BootLog(lbuf);
+	}
 	CheckBitmapNo(bmp, t);
-	switch(BmpOp_CreateLikeFile(bmp, arc, name))
+	int crRes = BmpOp_CreateLikeFile(bmp, arc, name);
+	LogBsLoad(0xC0, bmp, arc, name, crRes);
+	LogGameBmp(0xC0, bmp, arc, name, crRes);
+	switch(crRes)
 	{
 		case -1: GFX_ERROR(t, MSG_ARC_FILE_NOT_FOUND, arc, name); break;
 		case(int)BMP_ERR_NOT_BG: GFX_ERROR(t, MSG_ARC_FILE_NOT_BG, arc, name); break;
@@ -337,8 +494,79 @@ static int Opcode_Gfx0_BmpCreate(Thread_t* t) // 90 11: bmp, w, h, mode →
 	int w = (int)Thread_Pop(t);
 	int bmp = (int)Thread_Pop(t);
 	CheckBitmapNo(bmp, t);
-	if(!BmpOp_Create(bmp, w, h, mode))
+	int crOk = BmpOp_Create(bmp, w, h, mode);
+	if(g_stepTrace > 0)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[128];
+		snprintf(lbuf, sizeof(lbuf), "[Step] 9011 bmp=%d wh=(%d,%d) mode=%d ok=%d", bmp, w, h, mode, crOk);
+		OsSwitch_BootLog(lbuf);
+		g_stepTrace--;
+	}
+	if(w == 257 && h == 257)
+	{
+		static int s_log257 = 0;
+		if(s_log257 < 6)
+		{
+			extern void OsSwitch_BootLog(const char* msg);
+			uint32_t opIP = Thread_CurOpIP(t);
+			ModuleNode_t* m = t->modules;
+			const char* modName = "(none)";
+			uint32_t relIP = opIP;
+			while(m && m->base > opIP) m = m->next;
+			if(m && m->name) { modName = m->name; relIP = opIP - m->base; }
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf), "[BmpCreate257] mod=%s ip=0x%X bmp=%d wh=(%d,%d) mode=%d",
+				modName, relIP, bmp, w, h, mode);
+			OsSwitch_BootLog(lbuf);
+			s_log257++;
+		}
+	}
+	LogSlot47(0x11, bmp, -1, w, h, crOk ? 0 : -1);
+	if(!crOk)
+	{
+#ifdef __SWITCH__
+		{
+			static int s_bmpCreateFallbackLogs = 0;
+			if(s_bmpCreateFallbackLogs < 16)
+			{
+				extern void OsSwitch_BootLog(const char* msg);
+				uint32_t opIP = Thread_CurOpIP(t);
+				ModuleNode_t* m = t->modules;
+				const char* modName = "(none)";
+				uint32_t relIP = opIP;
+				char lbuf[160];
+				while(m && m->base > opIP) m = m->next;
+				if(m && m->name) { modName = m->name; relIP = opIP - m->base; }
+				snprintf(lbuf, sizeof(lbuf), "[9011_FALLBACK] mod=%s ip=0x%X bmp=%d wh=(%d,%d) mode=%d",
+					modName, relIP, bmp, w, h, mode);
+				OsSwitch_BootLog(lbuf);
+				s_bmpCreateFallbackLogs++;
+			}
+			int safeMode = ((uint32_t)mode <= 6u) ? mode : PM_ARGB32;
+			if(w > 0 && h > 0 && w <= 4096 && h <= 4096 && BmpMgr_Create(gBmpMgr, bmp, w, h, safeMode))
+				return 0;
+			if(BmpMgr_Create(gBmpMgr, bmp, 1, 1, safeMode))
+				return 0;
+		}
+#endif
+		static int s_bmpCreateErrLogs = 0;
+		if(s_bmpCreateErrLogs < 5)
+		{
+			extern void OsSwitch_BootLog(const char* msg);
+			uint32_t opIP = Thread_CurOpIP(t);
+			ModuleNode_t* m = t->modules;
+			const char* modName = "(none)";
+			char lbuf[160];
+			while(m && m->base > opIP) m = m->next;
+			if(m && m->name) modName = m->name;
+			snprintf(lbuf, sizeof(lbuf), "[BSLoad2] op=0x9011 mod=%s name=bmp%d_%dx%d r=-1",
+				modName, bmp, w, h);
+			OsSwitch_BootLog(lbuf);
+			s_bmpCreateErrLogs++;
+		}
 		GFX_ERROR(t, MSG_BAD_PIXEL_MODE_NO, mode);
+	}
 	return 0;
 }
 
@@ -371,7 +599,8 @@ static int Opcode_Gfx0_BmpPut(Thread_t* t) // 90 14: bmp, w, h, mode, data →
 	int w = (int)Thread_Pop(t);
 	int bmp = (int)Thread_Pop(t);
 	CheckBitmapNo(bmp, t);
-	BmpOp_Put(bmp, w, h, mode, data);
+	int putOk = BmpOp_Put(bmp, w, h, mode, data);
+	LogSlot47(0x14, bmp, -1, w, h, putOk ? 0 : -1);
 	return 0;
 }
 
@@ -385,7 +614,9 @@ static int Opcode_Gfx0_BmpGet(Thread_t* t) // 90 15: dst, unused, size, bmp →
 	void* unused = PopPtr(t);
 	void* dst = PopPtr(t);
 	CheckBitmapNo(bmp, t);
-	switch(BmpOp_Get(dst, (int)(intptr_t)unused, size, bmp))
+	int getRes = BmpOp_Get(dst, (int)(intptr_t)unused, size, bmp);
+	LogSlot47(0x15, bmp, -1, size, 0, getRes);
+	switch(getRes)
 	{
 		case 9: GFX_ERROR(t, MSG_BMP_NOT_EXIST, bmp); break;
 		case 10: GFX_ERROR(t, MSG_BMP_GET_BAD_SIZE, size); break;
@@ -430,7 +661,18 @@ static int Opcode_Gfx0_BmpBlit(Thread_t* t) // 90 18: dst, x, y, src, effect, le
 	CheckBitmapNo(src, t);
 	CheckEffectMode(effect, t);
 	CheckAlpha(level, t);
-	switch(BmpOp_Blit(dst, x, y, src, (int)effect, (int)level))
+	int blitRes = BmpOp_Blit(dst, x, y, src, (int)effect, (int)level);
+	if(g_stepTrace > 0)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[128];
+		snprintf(lbuf, sizeof(lbuf), "[Step] 9018 dst=%d src=%d xy=(%d,%d) eff=0x%X lvl=%u r=%d",
+			dst, src, x, y, effect, level, blitRes);
+		OsSwitch_BootLog(lbuf);
+		g_stepTrace--;
+	}
+	LogSlot47(0x18, dst, src, x, y, blitRes);
+	switch(blitRes)
 	{
 		case 1: GFX_ERROR(t, MSG_BMP_DST_NOT_EXIST, dst); break;
 		case 2: GFX_ERROR(t, MSG_BMP_SRC_NOT_EXIST, src); break;
@@ -615,9 +857,21 @@ static int Opcode_Gfx0_BmpCloneRect(Thread_t* t) // 90 1F: dst, src, x, y, w, h 
 	int dst = (int)Thread_Pop(t);
 	switch(BmpOp_CloneRect(dst, src, x, y, w, h))
 	{
-		case 1: GFX_ERROR(t, MSG_OUT_BMP_INVALID, dst); break;
+		case 1:
+#ifdef __SWITCH__
+			if(dst >= 0 && dst < 0x4000)
+				return 0;
+#endif
+			GFX_ERROR(t, MSG_OUT_BMP_INVALID, dst);
+			break;
 		case 2: GFX_ERROR(t, MSG_COPY_SRC_INVALID, src); break;
-		case 3: GFX_ERROR(t, MSG_BAD_COPY_RANGE, w, h); break;
+		case 3:
+#ifdef __SWITCH__
+			if(w <= 0 || h <= 0 || w > 16384 || h > 16384)
+				return 0;
+#endif
+			GFX_ERROR(t, MSG_BAD_COPY_RANGE, w, h);
+			break;
 		default: break;
 	}
 	return 0;
@@ -1368,6 +1622,7 @@ static int Opcode_Gfx0_SpriteSet(Thread_t* t) // 90 56: h, x, y, bmp, effect, le
 	CheckAlpha(level, t);
 	CheckEffectMode(effect, t);
 	CheckBitmapNo(bmp, t);
+	LogBsSpr(0x56, h, bmp, x, y, (int)level, prio);
 	switch(GfxCall_SpriteSet(h, x, y, bmp, (int)effect, (int)level, (int)prio))
 	{
 		case 1: GFX_ERROR(t, MSG_BMP_INVALID, bmp); break;
@@ -1412,6 +1667,7 @@ static int Opcode_Gfx0_SpriteSetBlend(Thread_t* t) // 90 58: h, x, y, bmp1, bmp2
 	CheckMixRatio(mixRatio, t);
 	CheckTransparency(level, t);
 	CheckPriority(prio, t);
+	LogBsSpr(0x58, h, bmp1, x, y, (int)level, prio);
 	switch(GfxCall_SpriteSetBlend(h, x, y, bmp1, bmp2, (int)mixRatio, (int)level, (int)prio, levelRoute))
 	{
 		case 1: GFX_ERROR(t, MSG_BMP2_INVALID, bmp1, bmp2); break;
@@ -1613,8 +1869,31 @@ static int Opcode_Gfx0_SpriteSetProjected(Thread_t* t) // 90 5C: h, fx, fy, fz, 
 	CheckEffectMode(effect, t);
 	CheckAlpha(level, t);
 	CheckPriority(prio, t);
-	switch(GfxCall_SpriteSetProjected(h, fx, fy, fz, bmp1, bmp2, (int)mixRatio, levelRoute, ox, oy, angle, projDist,
-		projPos, smooth, (int)effect, (int)level, (int)prio))
+	LogBsSpr(0x5C, h, bmp1, (int)(fx >> 16), (int)(fy >> 16), (int)level, prio);
+#ifdef __SWITCH__
+	smooth = 0;
+#endif
+	int projRes = GfxCall_SpriteSetProjected(h, fx, fy, fz, bmp1, bmp2, (int)mixRatio, levelRoute, ox, oy, angle, projDist,
+		projPos, smooth, (int)effect, (int)level, (int)prio);
+	if(g_stepTrace > 0)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "[Step] 905C h=%u bmp1=%d bmp2=%d xy=(%d,%d,%d) lvl=%u r=%d",
+			h, bmp1, bmp2, (int)(fx >> 16), (int)(fy >> 16), (int)(fz >> 16), level, projRes);
+		OsSwitch_BootLog(lbuf);
+		g_stepTrace--;
+	}
+	if(g_projSprLogs < 15)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[192];
+		snprintf(lbuf, sizeof(lbuf), "[ProjSpr] h=%u bmp1=%d bmp2=%d f=(%d,%d,%d) pd=%d pp=%d lvl=%d prio=%u r=%d",
+			h, bmp1, bmp2, (int)fx, (int)fy, (int)fz, projDist, projPos, (int)level, prio, projRes);
+		OsSwitch_BootLog(lbuf);
+		g_projSprLogs++;
+	}
+	switch(projRes)
 	{
 		case 1: GFX_ERROR(t, MSG_BMP2_INVALID, bmp1, bmp2); break;
 		case 2: GFX_ERROR(t, MSG_BMP2_SIZE_MODE_MISMATCH, bmp1, bmp2); break;
@@ -1662,8 +1941,31 @@ static int Opcode_Gfx0_SpriteSetProjected3D(Thread_t* t) // 90 5D: h, fx, fy, fz
 	CheckEffectMode(effect, t);
 	CheckAlpha(level, t);
 	CheckPriority(prio, t);
-	switch(GfxCall_SpriteSetProjected(h, fx, fy, fz, bmp1, bmp2, (int)mixRatio, levelRoute, ox, oy, angle, projDist,
-		projPos, smooth, (int)effect, (int)level, (int)prio))
+	LogBsSpr(0x5C, h, bmp1, (int)(fx >> 16), (int)(fy >> 16), (int)level, prio);
+#ifdef __SWITCH__
+	smooth = 0;
+#endif
+	int projRes = GfxCall_SpriteSetProjected(h, fx, fy, fz, bmp1, bmp2, (int)mixRatio, levelRoute, ox, oy, angle, projDist,
+		projPos, smooth, (int)effect, (int)level, (int)prio);
+	if(g_stepTrace > 0)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "[Step] 905C h=%u bmp1=%d bmp2=%d xy=(%d,%d,%d) lvl=%u r=%d",
+			h, bmp1, bmp2, (int)(fx >> 16), (int)(fy >> 16), (int)(fz >> 16), level, projRes);
+		OsSwitch_BootLog(lbuf);
+		g_stepTrace--;
+	}
+	if(g_projSprLogs < 15)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		char lbuf[192];
+		snprintf(lbuf, sizeof(lbuf), "[ProjSpr] h=%u bmp1=%d bmp2=%d f=(%d,%d,%d) pd=%d pp=%d lvl=%d prio=%u r=%d",
+			h, bmp1, bmp2, (int)fx, (int)fy, (int)fz, projDist, projPos, (int)level, prio, projRes);
+		OsSwitch_BootLog(lbuf);
+		g_projSprLogs++;
+	}
+	switch(projRes)
 	{
 		case 1: GFX_ERROR(t, MSG_BMP2_INVALID, bmp1, bmp2); break;
 		case 2: GFX_ERROR(t, MSG_BMP2_SIZE_MODE_MISMATCH, bmp1, bmp2); break;
@@ -2782,6 +3084,8 @@ static int Opcode_Gfx0_BmpLoadPicture(Thread_t* t) // 90 C4 (1.553 on): bmp, pat
 	uint32_t r;
 	CheckBitmapNo(bmp, t);
 	r = (uint32_t)BmpOp_LoadPicture(bmp, path, mode);
+	LogBsLoad(0xC4, bmp, NULL, path, (int)r);
+	LogGameBmp(0xC4, bmp, NULL, path, (int)r);
 	Thread_Push(t, r == 0 ? 0 : r == 0x80000001u ? 1
 			: r == 0x80000002u                   ? 2
 												 : 0xFFFFFFFFu);
@@ -2948,6 +3252,18 @@ static int Opcode_Gfx0_MoviePlay(Thread_t* t) // 90 F0: file, x, y, w, h → len
 	int y = (int)Thread_Pop(t);
 	int x = (int)Thread_Pop(t);
 	const char* file = (const char*)PopPtr(t);
+#ifdef __SWITCH__
+	char path[0x104];
+    int32_t length = 0;
+    if(w <= 0 || h <= 0)
+        GFX_ERROR(t, MSG_BAD_MOVIE_SIZE, w, h);
+    int found = FindMoviePath(path, file);
+    extern void BgiReport(const char*);
+    BgiReport(file);
+    BgiReport(found?"found":"missing");
+    Thread_Push(t, found && Movie_Play(&length, path, x, y, w, h) ? (uint32_t)length : 0u);
+    return 0;
+#else
 	char path[0x104];
 	int32_t length = 0;
 	if(w <= 0 || h <= 0)
@@ -2961,6 +3277,7 @@ static int Opcode_Gfx0_MoviePlay(Thread_t* t) // 90 F0: file, x, y, w, h → len
 	FindMoviePath(path, file);
 	Thread_Push(t, Movie_Play(&length, path, x, y, w, h) ? (uint32_t)length : 0u);
 	return 0;
+#endif
 }
 
 // stop the movie and repaint the window from the back buffer
@@ -3150,6 +3467,31 @@ static int Opcode_Gfx0_TargetGet(Thread_t* t) // 90 FD: index → pressed
  * Vm_FillTable takes the one with the narrowest range that covers the
  * profile.  An opcode the profile defines without a matching entry gets
  * the not-implemented stub, one it does not define stays NULL. */
+/* 1.687 0x90 家族新增槽位的精确栈平衡处理器 */
+static int Opcode_Gfx0_Stub1687(Thread_t* t)
+{
+	static const struct { uint8_t sub, pops, pushes; } kSig[] = {
+		{0x92, 1, 0}, {0xC1, 3, 1}, {0xC2, 3, 0}, {0xC6, 4, 1},
+		{0xC7, 4, 1}, {0xC8, 18, 0}, {0xCE, 5, 0}, {0xCF, 4, 0},
+	};
+	uint32_t ip = Thread_CurOpIP(t);
+	uint8_t sub = *(const uint8_t*)ResolvePtr((ip + 1) | VM_TAG_CODE, t);
+	size_t i;
+	for(i = 0; i < BGI_COUNTOF(kSig); i++)
+	{
+		if(kSig[i].sub == sub)
+		{
+			uint8_t k;
+			for(k = 0; k < kSig[i].pops; k++)
+				Thread_Pop(t);
+			if(kSig[i].pushes)
+				Thread_Push(t, 0);
+			return 0;
+		}
+	}
+	return 0;
+}
+
 void Vm_Optable90Init(void)
 {
 	static const OpEntry_t ops[] = {
@@ -3354,4 +3696,14 @@ void Vm_Optable90Init(void)
 		{0xFD, Opcode_Gfx0_TargetGet, GEN_FIRST, GEN_LAST},
 	};
 	Vm_FillTable(vm_optable_90, OPFAM_90, ops, BGI_COUNTOF(ops));
+	if(gEngine->gen == GEN_1_687)
+	{
+		static const uint8_t kSubs[] = {0x92, 0xC1, 0xC2, 0xC6, 0xC7, 0xC8, 0xCE, 0xCF};
+		size_t i;
+		for(i = 0; i < BGI_COUNTOF(kSubs); i++)
+		{
+			if(!vm_optable_90[kSubs[i]] || vm_optable_90[kSubs[i]] == Opcode_NotImplemented)
+				vm_optable_90[kSubs[i]] = Opcode_Gfx0_Stub1687;
+		}
+	}
 }

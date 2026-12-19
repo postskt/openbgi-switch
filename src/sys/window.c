@@ -119,6 +119,19 @@ static void Wnd_SysKey(int vk)
  * as the left one; every right press posts event 0x81 regardless. */
 static void Wnd_MouseButton(int button, int down, int x, int y)
 {
+	extern int g_traceAfterTitle;
+	if(down && g_traceAfterTitle && button != 0)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		static int s_inMouseLogs = 0;
+		if(s_inMouseLogs < 60)
+		{
+			char lbuf[96];
+			snprintf(lbuf, sizeof(lbuf), "[InMouse] btn=%d xy=(%d,%d)", button, x, y);
+			OsSwitch_BootLog(lbuf);
+			s_inMouseLogs++;
+		}
+	}
 	uint32_t lp = ((uint32_t)y << 16) | (x & 0xffff);
 	if(Dbg_OverlayMouse(x, y, button, down))
 		return;

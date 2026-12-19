@@ -14,6 +14,7 @@
  * everything else goes to Font_PaintGlyph.  Bmp_RotateSquare, used by the
  * vertical layout, lives here as well.
  */
+#include <stdio.h>
 #include "text_internal.h"
 
 // ---- the glyph sheet ---------------------------------------------------------------------------
@@ -176,6 +177,7 @@ int Text_SetItemBitmaps(int n, const int* bmpList, int* outBad)
 {
 	int i;
 
+	gTextCursorSet = 1;
 	for(i = 0; i < gTextItemCount; i++)
 		BGI_Free(gTextItems[i].pixels);
 	if(gTextItemCount > 0)

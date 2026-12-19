@@ -33,8 +33,8 @@ int gDisplayEnabled = 1; // "90 01": nothing is presented while 0
 
 /* The picture sizes by size index.  The table changed with the builds,
  * and from 1.494 on a script can redefine an entry ("81 60"). */
-int gScreenWidths[8] = {320, 640, 800, 1024, 1152, 1280, 1600, 0};
-int gScreenHeights[8] = {240, 480, 600, 768, 864, 960, 1200, 0};
+int gScreenWidths[16] = {320, 640, 800, 1024, 1152, 1280, 1600, 0};
+int gScreenHeights[16] = {240, 480, 600, 768, 864, 960, 1200, 0};
 
 static int gFrameW, gFrameH;           // what the window manager adds around the client area, pixels
 static int gScreenW, gScreenH;         // the screen size (halved for two monitors side by side)
@@ -67,8 +67,18 @@ void Display_InitSizeTable(void)
 	static const int h169[8] = {240, 480, 600, 768, 864, 960, 1200, 0};
 	static const int w494[8] = {320, 640, 800, 1024, 1024, 1024, 1280, 1920}; // 1.494 .. 1.654
 	static const int h494[8] = {240, 480, 600, 768, 576, 600, 720, 1080};
-	static const int w659[8] = {320, 640, 800, 1024, 1024, 1280, 1280, 1920}; // 1.659 on
+	static const int w659[8] = {320, 640, 800, 1024, 1024, 1280, 1280, 1920}; // 1.659 .. 1.669
 	static const int h659[8] = {240, 480, 600, 768, 576, 960, 720, 1440};
+	static const int w670[16] = {320, 640, 800, 1024, 1024, 1280, 1280, 1920, 1920, 2560, 2560, 3840, 3840, 1600, 1366, 960}; // 1.670 on
+	static const int h670[16] = {240, 480, 600, 768, 576, 960, 720, 1440, 1080, 1920, 1440, 2880, 2160, 900, 768, 540};
+	memset(gScreenWidths, 0, sizeof gScreenWidths);
+	memset(gScreenHeights, 0, sizeof gScreenHeights);
+	if(gEngine->gen >= GEN_1_670)
+	{
+		memcpy(gScreenWidths, w670, sizeof w670);
+		memcpy(gScreenHeights, h670, sizeof h670);
+		return;
+	}
 	const int *w = w169, *h = h169;
 	if(gEngine->gen <= GEN_1_66)
 		w = w158, h = h158;
@@ -76,14 +86,14 @@ void Display_InitSizeTable(void)
 		w = w659, h = h659;
 	else if(gEngine->gen >= GEN_1_494)
 		w = w494, h = h494;
-	memcpy(gScreenWidths, w, sizeof gScreenWidths);
-	memcpy(gScreenHeights, h, sizeof gScreenHeights);
+	memcpy(gScreenWidths, w, 8 * sizeof(int));
+	memcpy(gScreenHeights, h, 8 * sizeof(int));
 }
 
 // "81 60" (1.494 on): redefine a size entry; 0 ok, 1 bad index, 2 bad size.
 int Display_SetSizeEntry(int idx, int w, int h)
 {
-	if((unsigned)idx >= 8)
+	if((unsigned)idx >= (gEngine->gen >= GEN_1_670 ? 16u : 8u))
 		return 1;
 	if(w <= 0 || h <= 0)
 		return 2;

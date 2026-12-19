@@ -54,6 +54,18 @@ uint8_t* PixBuf_Alloc(PixBuf_t* b, uint32_t n)
 {
 	if(b->allocated)
 		return NULL;
+#ifdef __SWITCH__
+	if(n > 0x10000000u)
+	{
+		FILE* efp = fopen("sdmc:/bgi_oom.txt", "a");
+		if(efp)
+		{
+			fprintf(efp, "[PIXBUF_HUGE] n=%u ret0=%p\n", (unsigned)n, __builtin_return_address(0));
+			fflush(efp);
+			fclose(efp);
+		}
+	}
+#endif
 	b->data = (uint8_t*)BGI_Alloc(n);
 	b->size = n;
 	b->allocated = 1;
@@ -411,6 +423,8 @@ int Thread_SpawnBorrower(Thread_t* t, uint32_t stackEntries, uint32_t codeSize, 
 void Thread_Delete(Thread_t* t)
 {
 	uint32_t dummy;
+	if(!t)
+		return;
 	if(t->lender)
 	{
 		Thread_TakeBack(t->lender, t);
@@ -431,25 +445,32 @@ void Thread_Delete(Thread_t* t)
 		{
 			PixBuf_Dtor(t->stackBuf);
 			BGI_Free(t->stackBuf);
+			t->stackBuf = NULL;
 		}
 		if(t->codeBuf)
 		{
 			PixBuf_Dtor(t->codeBuf);
 			BGI_Free(t->codeBuf);
+			t->codeBuf = NULL;
 		}
 		if(t->dataBuf)
 		{
 			PixBuf_Dtor(t->dataBuf);
 			BGI_Free(t->dataBuf);
+			t->dataBuf = NULL;
 		}
 		if(t->heap)
 		{
 			Heap_Destroy(t->heap);
+			t->heap = NULL;
 		}
 	}
 	Thread_FreeModules(t);
 	if(t->wait)
+	{
 		Wait_Release(t->wait);
+		t->wait = NULL;
+	}
 	while(Thread_ListPopFront(t, &dummy))
 		;
 	BGI_Free(t);

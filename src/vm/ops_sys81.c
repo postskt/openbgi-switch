@@ -206,7 +206,21 @@ static int Opcode_Sys81_LoadFileRangeRaw(Thread_t* t) // 81 30: buf, arc, name, 
 	const char* name = (const char*)PopPtr(t);
 	const char* arc = (const char*)PopPtr(t);
 	void* buf = PopPtr(t);
-	Thread_Push(t, (uint32_t)LoadFileRange(buf, arc, name, off, size));
+	int r = LoadFileRange(buf, arc, name, off, size);
+	static int s_log30 = 0;
+	if(s_log30 < 25 && arc && strstr(arc, "data02") && size == 0x14)
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		const uint8_t* b = (const uint8_t*)buf;
+		uint16_t w = (r == 0 && b) ? (uint16_t)(b[16] | (b[17] << 8)) : 0;
+		uint16_t h = (r == 0 && b) ? (uint16_t)(b[18] | (b[19] << 8)) : 0;
+		char lbuf[192];
+		snprintf(lbuf, sizeof(lbuf), "[sys81:30] arc=%s name=%s r=%d hdr=%.12s wh=(%u,%u)",
+			arc, name ? name : "(null)", r, (r == 0 && b) ? (const char*)b : "", (unsigned)w, (unsigned)h);
+		OsSwitch_BootLog(lbuf);
+		s_log30++;
+	}
+	Thread_Push(t, (uint32_t)r);
 	return 0;
 }
 
@@ -626,6 +640,87 @@ static int Opcode_Sys81_CreateShortcutArgs(Thread_t* t) // 81 F7 (1.553 on): arg
  * with its patterns, and the patterns ";"-separated), title and initialDir may be 0; code 0
  * when a file was chosen (its path in out, 0x30c bytes), -1 cancelled, 4
  * another kind, 7 count below 1 */
+/* 81 39 (1.588 on): buf, out, path → ok
+ * Load the loose file `path` (a sub-directory path under the game's base,
+ * as Yubisaki Connection's "Definition\CVTD\Animation*", which the boot
+ * probes with a buffer from "80 20"): *out receives the loaded size, the
+ * content goes to buf (buf = NULL probes the size alone) and the flag goes
+ * to the stack.  The files are optional - the original answers a miss with
+ * 1 and leaves *out alone, which is all these games see of it; a file that
+ * does exist needs its format parsed, which is not here yet. */
+static int Opcode_Sys81_LoadPathFile(Thread_t* t) // 81 39: buf, out, path → ok
+{
+	const char* path = (const char*)PopPtr(t);
+	uint32_t* out = (uint32_t*)PopPtr(t);
+	char* buf = (char*)PopPtr(t);
+	OsFile_t* f = path ? OS_FileOpenRead(path) : NULL;
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		static int s_op8139Enter = 0;
+		if(s_op8139Enter < 10)
+		{
+			char lbuf[192];
+			snprintf(lbuf, sizeof(lbuf), "[Op8139] enter path=%s buf=%p f=%p",
+				path ? path : "(null)", (void*)buf, (void*)f);
+			OsSwitch_BootLog(lbuf);
+			s_op8139Enter++;
+		}
+	}
+	if(!f)
+	{
+		Thread_Push(t, 1); // the original's miss answer; *out stays as it is
+		return 0;
+	}
+
+	uint8_t hdr[16];
+	if(OS_FileRead(f, hdr, sizeof(hdr)) != sizeof(hdr) || memcmp(hdr, "BURIKO ARC20", 12) != 0)
+	{
+		OS_FileClose(f);
+		Thread_Push(t, 1);
+		return 0;
+	}
+
+	uint32_t count = (uint32_t)hdr[12] | ((uint32_t)hdr[13] << 8) |
+		((uint32_t)hdr[14] << 16) | ((uint32_t)hdr[15] << 24);
+	uint32_t totalBytes = 0;
+	char* dst = buf;
+	for(uint32_t i = 0; i < count; i++)
+	{
+		uint8_t ent[128];
+		if(OS_FileRead(f, ent, sizeof(ent)) != sizeof(ent))
+			break;
+		char name[97];
+		memcpy(name, ent, 96);
+		name[96] = '\0';
+		size_t len = strlen(name) + 1;
+		totalBytes += (uint32_t)len;
+		if(dst)
+		{
+			memcpy(dst, name, len);
+			dst += len;
+		}
+	}
+	OS_FileClose(f);
+	if(out)
+		*out = buf ? count : totalBytes;
+
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		static int s_op8139Logs = 0;
+		if(s_op8139Logs < 10)
+		{
+			char lbuf[192];
+			snprintf(lbuf, sizeof(lbuf), "[Op8139] path=%s buf=%p cnt=%u bytes=%u out=%u -> 0",
+				path ? path : "(null)", (void*)buf, (unsigned)count,
+				(unsigned)totalBytes, (unsigned)(buf ? count : totalBytes));
+			OsSwitch_BootLog(lbuf);
+			s_op8139Logs++;
+		}
+	}
+	Thread_Push(t, 0);
+	return 0;
+}
+
 static int Opcode_Sys81_FileDialogMulti(Thread_t* t) // 81 38 (1.553 on): out, count, descs, patterns, title, initialDir, kind → code
 {
 	int kind = (int)Thread_Pop(t);
@@ -730,6 +825,32 @@ static int Opcode_Sys81_FileSeek(Thread_t* t) // 81 2B (1.573 on): status, handl
 /* Fill vm_optable_81 for the selected engine profile; the entries name an
  * opcode, its handler and the generations it exists in (see
  * Vm_Optable80Init in ops_sys.c for the rules) */
+static int Opcode_Sys81_27_1686(Thread_t* t) // 81 27: str → is_utf8 (0/1)
+{
+	const unsigned char* s = (const unsigned char*)PopPtr(t);
+	if(!s || !*s)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	int ok = 1;
+	while(*s)
+	{
+		if(*s < 0x80) { s++; continue; }
+		if(*s < 0xC2) { ok = 0; break; }
+		int n = (*s < 0xE0) ? 2 : (*s < 0xF0) ? 3 : (*s < 0xF5) ? 4 : 0;
+		if(!n) { ok = 0; break; }
+		for(int i = 1; i < n; i++)
+		{
+			if((s[i] & 0xC0) != 0x80) { ok = 0; break; }
+		}
+		if(!ok) break;
+		s += n;
+	}
+	Thread_Push(t, (uint32_t)ok);
+	return 0;
+}
+
 void Vm_Optable81Init(void)
 {
 	static const OpEntry_t ops[] = {
@@ -758,6 +879,7 @@ void Vm_Optable81Init(void)
 		{0x31, Opcode_Sys81_HttpGet, GEN_1_529, GEN_LAST},
 		{0x3B, Opcode_Sys81_ArcEntryDialog, GEN_1_529, GEN_LAST},
 		{0x38, Opcode_Sys81_FileDialogMulti, GEN_1_553, GEN_LAST},
+		{0x39, Opcode_Sys81_LoadPathFile, GEN_1_588, GEN_LAST},
 		{0x60, Opcode_Sys81_SetSizeEntry, GEN_1_494, GEN_LAST},
 		{0x63, Opcode_Sys81_SetFullscreenFit, GEN_1_529, GEN_LAST},
 		{0x64, Opcode_Sys81_SetWindowSize, GEN_1_529, GEN_LAST},
@@ -791,4 +913,8 @@ void Vm_Optable81Init(void)
 		{0x65, Opcode_Sys81_LockWindowPos, GEN_1_69_472, GEN_LAST},
 	};
 	Vm_FillTable(vm_optable_81, OPFAM_81, ops, BGI_COUNTOF(ops));
+    /* Vm_FillTable inherits 1.670 for this profile, which omits 81 27. */
+    if(gEngine->gen == GEN_1_687 && Engine_OpcodeOverride(OPFAM_81,0x27) != 0)
+        vm_optable_81[0x27] = Opcode_Sys81_27_1686;
+
 }

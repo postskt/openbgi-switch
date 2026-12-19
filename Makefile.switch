@@ -47,7 +47,7 @@ CFLAGS  := $(ARCH) -std=c99 -O2 -g -Wall -Wextra -Wno-unused-parameter \
 # 链接参数与库依赖
 LIBPATHS := -L$(DEVKITPRO)/libnx/lib -L$(DEVKITPRO)/portlibs/switch/lib
 SPECS    := -specs=$(DEVKITPRO)/libnx/switch.specs
-LDFLAGS  := $(ARCH) $(SPECS) -g -pie $(LIBPATHS)
+LDFLAGS  := $(ARCH) $(SPECS) -g -pie -Wl,-z,nopack-relative-relocs $(LIBPATHS)
 
 # Switch SDL2/OpenGL/音频等完整静态依赖链
 # freetype 由 devkitPro 预编译时启用了 harfbuzz/libpng/bzip2 集成，需一并补链；
@@ -95,7 +95,22 @@ $(TARGET_NSO): $(TARGET_ELF) | $(OUTPUT_DIR)
 	$(ELF2NSO) $< $@
 	@echo "=== Switch Homebrew Built: $@ ==="
 
-$(TARGET_NRO): $(TARGET_ELF) $(TARGET_NACP) | $(OUTPUT_DIR)
+# Loose NROs prefer an adjacent romfs directory. Bundled builds retain romfsInit.
+ifeq ($(wildcard romfs),)
+NRO_ELF := $(BUILD_DIR)/bgi-loose.elf
+NRO_ENTRY := $(BUILD_DIR)/os/switch/process-loose.o
+NRO_OBJS := $(filter-out $(BUILD_DIR)/os/switch/process.o,$(OBJS)) $(NRO_ENTRY)
+$(NRO_ENTRY): src/os/switch/process.c | $(BUILD_DIR) inc/bgi/msg.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DBGI_LOOSE_NRO -MMD -MP -c -o $@ $<
+$(NRO_ELF): $(NRO_OBJS) | $(BUILD_DIR)
+	$(CC) $(LDFLAGS) -o $@ $(NRO_OBJS) $(LIBS)
+-include $(NRO_ENTRY:.o=.d)
+else
+NRO_ELF := $(TARGET_ELF)
+endif
+
+$(TARGET_NRO): $(NRO_ELF) $(TARGET_NACP) | $(OUTPUT_DIR)
 	@echo "  ELF2NRO $@"
 	$(ELF2NRO) $< $@ --nacp=$(TARGET_NACP) $(ICON_ARG) $(ROMFS_ARG)
 	@echo "=== Switch Homebrew Built: $@ ==="

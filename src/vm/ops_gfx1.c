@@ -667,6 +667,30 @@ static int Opcode_Gfx1_SetTextScaleDivisor(Thread_t* t)
 	return 0;
 }
 
+/* 91 0A (1.636 on): value, id → ok
+ * Set a named system parameter.  The original compares `id` against its
+ * known parameter numbers and stores `value` into the matching global
+ * (1.659.7: 0x1220000 → 0x53065C, 0x80111600 → 0x53169C), pushing 1 when
+ * the number was known and 0 when not.  Yubisaki Connection's boot sets
+ * both known parameters to 1.  What the original's renderer reads out of
+ * them is not known yet, so the values are recorded only. */
+static uint32_t Gfx1_Param1220000; // the original's 0x53065C
+static uint32_t Gfx1_Param80111600; // the original's 0x53169C
+
+static int Opcode_Gfx1_SetSystemParam(Thread_t* t)
+{
+	uint32_t value = Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	int ok = 0;
+	switch(id)
+	{
+		case 0x1220000:  Gfx1_Param1220000 = value; ok = 1; break;
+		case 0x80111600: Gfx1_Param80111600 = value; ok = 1; break;
+	}
+	Thread_Push(t, (uint32_t)ok);
+	return 0;
+}
+
 /* 91 9A (1.529 on): func, param →
  * Set a text function (Text_SetFunction; the numbers are 0 and 0x80000000
  * .. 0x8000000A, see bgi/gfx/text.h).  An unknown number or a bad
@@ -1360,6 +1384,57 @@ static int Opcode_Gfx1_SetKeyMap(Thread_t* t) // 91 BF: no, actions →
  * GEN_LAST for one that never changed); where an opcode changed meaning
  * between builds (91 8C .. 8F, 91 98) two entries with disjoint ranges
  * cover it, see Vm_FillTable. */
+/* 1.687 0x91 家族新增槽位的精确栈平衡处理器 */
+static int Opcode_Gfx1_Stub1687(Thread_t* t)
+{
+	static const struct { uint8_t sub, pops, pushes; } kSig[] = {
+		{0x03, 4, 1}, {0x04, 6, 0}, {0x05, 4, 1}, {0x0B, 1, 0}, {0x0C, 1, 1},
+		{0x17, 6, 0}, {0x3D, 2, 0}, {0x69, 3, 0}, {0x70, 6, 1}, {0x71, 1, 0},
+		{0x73, 3, 1}, {0x74, 2, 0}, {0x75, 6, 0}, {0x76, 6, 0}, {0x78, 7, 0},
+		{0x79, 4, 0}, {0x7A, 4, 0}, {0x7B, 6, 0}, {0x7C, 3, 0}, {0x7D, 4, 0},
+		{0x7E, 4, 1}, {0x7F, 4, 1}, {0xBB, 4, 1}, {0xBC, 1, 1}, {0xBD, 11, 1},
+		{0xF8, 3, 0}, {0xF9, 0, 1}, {0xFA, 0, 1}, {0xFB, 1, 1},
+	};
+	uint32_t ip = Thread_CurOpIP(t);
+	uint8_t sub = *(const uint8_t*)ResolvePtr((ip + 1) | VM_TAG_CODE, t);
+	size_t i;
+	for(i = 0; i < BGI_COUNTOF(kSig); i++)
+	{
+		if(kSig[i].sub == sub)
+		{
+			uint8_t k;
+			for(k = 0; k < kSig[i].pops; k++)
+				Thread_Pop(t);
+			if(kSig[i].pushes)
+				Thread_Push(t, 0);
+			return 0;
+		}
+	}
+	return 0;
+}
+
+/* 1.670 鉴赏模式影片占位：91 F8 (弹3压1:0), 91 F9 (弹0压0), 91 FA (弹0压1:0) */
+static int Opcode_Gfx1_MoviePlay1670(Thread_t* t)
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_Gfx1_MovieStop1670(Thread_t* t)
+{
+	BGI_UNUSED(t);
+	return 0;
+}
+
+static int Opcode_Gfx1_MoviePlaying1670(Thread_t* t)
+{
+	Thread_Push(t, 0);
+	return 0;
+}
+
 void Vm_Optable91Init(void)
 {
 	static const OpEntry_t ops[] = {
@@ -1367,6 +1442,7 @@ void Vm_Optable91Init(void)
 		{0x06, Opcode_Gfx1_SetGlobalOffset, GEN_1_616, GEN_LAST},
 		{0x55, Opcode_Gfx1_SpriteLinkMask, GEN_1_529, GEN_LAST},
 		{0x09, Opcode_Gfx1_SetSizeLimitSelect, GEN_1_653, GEN_LAST},
+		{0x0A, Opcode_Gfx1_SetSystemParam, GEN_1_636, GEN_LAST},
 		{0x0D, Opcode_Gfx1_SetPropFontAdvance, GEN_1_547, GEN_LAST},
 		{0x0E, Opcode_Gfx1_SetFaceAdjust, GEN_1_529, GEN_LAST},
 		{0x0F, Opcode_Gfx1_FontPreopen, GEN_1_529, GEN_LAST},
@@ -1453,6 +1529,23 @@ void Vm_Optable91Init(void)
 		{0xBA, Opcode_Gfx1_SprPanelStart, GEN_FIRST, GEN_LAST},
 		{0xBF, Opcode_Gfx1_SetKeyMap, GEN_FIRST, GEN_LAST},
 		{0xDB, Opcode_Gfx1_KnobDragHandle, GEN_1_588, GEN_LAST},
+		{0xF8, Opcode_Gfx1_MoviePlay1670, GEN_1_670, GEN_1_670},
+		{0xF9, Opcode_Gfx1_MovieStop1670, GEN_1_670, GEN_1_670},
+		{0xFA, Opcode_Gfx1_MoviePlaying1670, GEN_1_670, GEN_1_670},
 	};
 	Vm_FillTable(vm_optable_91, OPFAM_91, ops, BGI_COUNTOF(ops));
+	if(gEngine->gen == GEN_1_687)
+	{
+		static const uint8_t kSubs[] = {
+			0x03, 0x04, 0x05, 0x0B, 0x0C, 0x17, 0x3D, 0x69, 0x70, 0x71,
+			0x73, 0x74, 0x75, 0x76, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D,
+			0x7E, 0x7F, 0xBB, 0xBC, 0xBD, 0xF8, 0xF9, 0xFA, 0xFB,
+		};
+		size_t i;
+		for(i = 0; i < BGI_COUNTOF(kSubs); i++)
+		{
+			if(!vm_optable_91[kSubs[i]] || vm_optable_91[kSubs[i]] == Opcode_NotImplemented)
+				vm_optable_91[kSubs[i]] = Opcode_Gfx1_Stub1687;
+		}
+	}
 }

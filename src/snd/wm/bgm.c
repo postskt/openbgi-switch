@@ -242,7 +242,14 @@ int Wm_BgmFadeOut(int ch, int ms)
 	Wm_Lock();
 	res = Wm_BgmCheck(ch);
 	if(res == 0)
+	{
+		if(ms <= 0)
+		{
+			Wm_Unlock();
+			return Wm_BgmStop(ch);
+		}
 		Fade_Start(&gBgm[ch].fade, OS_TicksMs(), ms, gBgm[ch].fadeLevel, 0);
+	}
 	Wm_Unlock();
 	return res;
 }

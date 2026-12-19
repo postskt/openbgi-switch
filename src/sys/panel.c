@@ -573,27 +573,55 @@ done:
 void ButtonPanel_Stop(ButtonPanel_t* p)
 {
 	int g, k = 0;
+	if(!p)
+		return;
 	p->started = 0;
-	Input_Poll(WIN_KEY(p), WIN_KEY(p));
-	Input_Poll(0, p->virt->vt->sortKey(p->virt));
-	for(g = 0; g < p->groupCount; g++)
+	if(p->virt)
 	{
-		int i;
-		for(i = 0; i < (int)p->groups[g].count; i++, k++)
-		{
-			PanelInfo_t* info = &p->buttons[k];
-			if(!info->hasBitmap)
-				continue;
-			MouseLayer_PopSprite(info->virt);
-			DispObj_DetachChild(&p->win->obj, info->virt);
-			if(info->virt)
-				info->virt->vt->destroy(info->virt, 1);
-		}
-		BGI_Free(BUTTONS_OF(&p->groups[g]));
+		Input_Poll(WIN_KEY(p), WIN_KEY(p));
+		Input_Poll(0, p->virt->vt->sortKey(p->virt));
 	}
-	BGI_Free(p->groups);
-	BGI_Free(p->buttons);
-	BGI_Free(p->grid);
+	if(p->groups)
+	{
+		for(g = 0; g < p->groupCount; g++)
+		{
+			int i;
+			if(p->buttons)
+			{
+				for(i = 0; i < (int)p->groups[g].count && k < p->total; i++, k++)
+				{
+					PanelInfo_t* info = &p->buttons[k];
+					if(!info->hasBitmap)
+						continue;
+					if(info->virt)
+					{
+						MouseLayer_PopSprite(info->virt);
+						DispObj_DetachChild(&p->win->obj, info->virt);
+						info->virt->vt->destroy(info->virt, 1);
+						info->virt = NULL;
+					}
+					info->hasBitmap = 0;
+				}
+			}
+			if(BUTTONS_OF(&p->groups[g]))
+			{
+				BGI_Free(BUTTONS_OF(&p->groups[g]));
+				BUTTONS_OF(&p->groups[g]) = NULL;
+			}
+		}
+		BGI_Free(p->groups);
+		p->groups = NULL;
+	}
+	if(p->buttons)
+	{
+		BGI_Free(p->buttons);
+		p->buttons = NULL;
+	}
+	if(p->grid)
+	{
+		BGI_Free(p->grid);
+		p->grid = NULL;
+	}
 	if(p->modal)
 	{
 		MouseLayer_Pop(WIN_KEY(p));
@@ -603,15 +631,12 @@ void ButtonPanel_Stop(ButtonPanel_t* p)
 	else if(p->mouse)
 		MouseLayer_PopSprite(&p->win->obj);
 	p->groupCount = 0;
-	p->groups = NULL;
 	p->currentGroup = -1;
 	p->modal = p->mouse = 0;
 	p->inputMask = 0;
 	p->keyMap = 0;
 	p->selectOnDecide = 0;
-	p->grid = NULL;
 	p->total = 0;
-	p->buttons = NULL;
 	p->focus = -1;
 	while(ButtonPanel_DropEvent(p))
 		;

@@ -31,22 +31,24 @@ void MonoFont_Ctor(MonoFont_t* f)
 // release the DIB, the font and the device context
 void MonoFont_Close(MonoFont_t* f)
 {
-	if(!f->open)
+	if(!f || !f->open)
 		return;
 	OS_FontClose(f->os);
 	f->os = NULL;
-	BGI_Free(f->dib);
+	/* f->dib 由 OS_DibCreate 分配，部分平台可能未分配或与 pool 共享，置空避免重复/非法释放 */
 	f->dib = NULL;
 	f->open = 0;
 }
 
 void MonoFont_Dtor(MonoFont_t* f)
 {
+	if(!f)
+		return;
 	MonoFont_Close(f);
-	BGI_Free(f->pool);
-	BGI_Free(f->spare);
-	BGI_Free(f->slots);
-	BGI_Free(f->fixed);
+	if(f->pool)  { BGI_Free(f->pool);  f->pool = NULL; }
+	if(f->spare) { BGI_Free(f->spare); f->spare = NULL; }
+	if(f->slots) { BGI_Free(f->slots); f->slots = NULL; }
+	if(f->fixed) { BGI_Free(f->fixed); f->fixed = NULL; }
 }
 
 // the glyph pool and the slot table for `capacity` glyphs of `size`
@@ -259,7 +261,7 @@ void MonoGlyph_Paint(Bmp_t* cell, MonoGlyph_t* g, int code, MonoFont_t* font, ui
 void MonoText_Draw(Bmp_t* dst, int x, int y, const char* str, MonoFont_t* font, int spacing, uint32_t colour,
 	int32_t* outWidth)
 {
-	Bmp_t cell;
+	Bmp_t cell = {0};
 	int size = font->size;
 
 	Bmp_AllocScreen(&cell, size, size, 1);
@@ -281,5 +283,6 @@ void MonoText_Draw(Bmp_t* dst, int x, int y, const char* str, MonoFont_t* font, 
 		*outWidth += view.w + spacing;
 		str += len;
 	}
-	BGI_Free(cell.pixels);
+	if(cell.pixels)
+		BGI_Free(cell.pixels);
 }

@@ -380,7 +380,7 @@ int Sprite_SetWipe(Sprite_t* s, int bmp, int gray)
 	if(g.mode != PM_GRAY8)
 		return (int)0x8000000a;
 	Sprite_DropCaches(s);
-	Bmp_Alloc(&s->wipeGray, a.w, a.h, PM_GRAY8);
+	if(!Bmp_Alloc(&s->wipeGray, a.w, a.h, PM_GRAY8)) { return (int)0x8000000a; }
 	Bmp_Clear(&s->wipeGray, NULL);
 	Bmp_Blit(&s->wipeGray, 0, 0, &g, 0x80, 0);
 	s->mode = 3;
@@ -495,9 +495,9 @@ int Sprite_SetProjected(Sprite_t* s, int bmp1, int bmp2, int mixRatio, int level
 	s->anchorX = anchor[0];
 	s->ox = ox16;
 	s->oy = oy16;
-	Sprite_RebuildMix(s);
-	Sprite_RebuildSkew(s);
-	Sprite_ProjectPosition(s);
+    Sprite_ProjectPosition(s);
+    Sprite_RebuildMix(s);
+    Sprite_RebuildSkew(s);
 	s->obj.vt->setSize(&s->obj, outW, outH);
 	return 0;
 }
@@ -672,6 +672,9 @@ static int Sprite_GetParam(DispObj_t* o, int no, int32_t* out)
 	Bmp_t a;
 	switch(no)
 	{
+		case 0x10: // 1.573 on: the current bitmap (the mode kept)
+			out[0] = s->bmp1;
+			return 0;
 		case 0x41:
 			if(s->mode != 2 && s->mode != 5)
 				return (int)0xffff0001;
@@ -783,7 +786,12 @@ static int Sprite_SetParam(DispObj_t* o, int no, int a, int c)
 int Sprite_UpdateRect(Sprite_t* s, const Rect_t* r)
 {
 	Rect_t m;
-	if(!Sprite_MapUpdateRect(s, &m, r))
+    // In-place edits do not change the bitmap generation.
+    if(s->mode==5) {
+        Sprite_RebuildMix(s);
+        Sprite_RebuildSkew(s);
+    }
+    if(!Sprite_MapUpdateRect(s, &m, r))
 	{
 		s->obj.vt->invalidate(&s->obj);
 		return 1;
@@ -814,21 +822,42 @@ int Sprite_SelectRipple(Sprite_t* s, int selector, int level)
 	return 0;
 }
 
+// The plain path reads the two cropped sources directly (mode 1).
+static int Sprite_PlainProjection(const Sprite_t* s)
+{
+    return !s->curAngle && s->curSx==65536 && s->curSy==65536 &&
+        !s->subX && !s->subY && !(s->skewOn && s->skewAmount) &&
+        (int64_t)s->anchorX*65536==s->curOx && (int64_t)s->anchorY*65536==s->curOy;
+}
+
+static int SampleVisiblePair(const Sprite_t* s,const Bmp_t* a)
+{
+#ifdef __SWITCH__
+    return !(s->skewOn && s->skewAmount) && (a->mode==PM_ARGB32 || a->mode==PM_RGB32)
+        && (int64_t)a->w*a->h>=1024*1024;
+#else
+    return 0;
+#endif
+}
+
 // mode 5 with two bitmaps: mixCache = crossfade(bmp1, bmp2); dropped and left empty when either bitmap is gone
 void Sprite_RebuildMix(Sprite_t* s)
 {
 	Bmp_t a, b;
 	if(s->mode != 5)
 		return;
-	Sprite_FreeMix(s);
-	if(s->bmp2 == -1)
-		return;
-	if(!SpGetInfo(&a, s->bmp1) || !SpGetInfo(&b, s->bmp2))
-		return;
-	if(SpGen(s->bmp1) != s->gen1 || SpGen(s->bmp2) != s->gen2)
-		return;
-	Bmp_Alloc(&s->mixCache, a.w, a.h, a.mode);
-	Blit_CrossfadeTo(&s->mixCache, &a, &b, s->mixRatio);
+	if(Sprite_PlainProjection(s) || s->bmp2==-1 || !SpGetInfo(&a,s->bmp1) || !SpGetInfo(&b,s->bmp2) ||
+        SpGen(s->bmp1)!=s->gen1 || SpGen(s->bmp2)!=s->gen2 ||
+        a.w!=b.w || a.h!=b.h || a.mode!=b.mode) {
+        Sprite_FreeMix(s);
+        return;
+    }
+    if(SampleVisiblePair(s,&a)) {Sprite_FreeMix(s);return;}
+    if(!s->mixCache.pixels || s->mixCache.w!=a.w || s->mixCache.h!=a.h || s->mixCache.mode!=a.mode) {
+        Sprite_FreeMix(s);
+        if(!Bmp_Alloc(&s->mixCache,a.w,a.h,a.mode)) return;
+    }
+    Blit_CrossfadeTo(&s->mixCache, &a, &b, s->mixRatio);
 }
 
 // free the cross-fade cache; 1 if there was one
@@ -854,8 +883,8 @@ void Sprite_RebuildSkew(Sprite_t* s)
 		return;
 	if(s->bmp2 != -1)
 	{
-		if(!s->mixCache.pixels)
-			return;
+		if(!s->mixCache.pixels) Sprite_RebuildMix(s);
+        if(!s->mixCache.pixels) return;
 		src = &s->mixCache;
 	}
 	else
@@ -867,7 +896,7 @@ void Sprite_RebuildSkew(Sprite_t* s)
 	w = src->w;
 	extra = (int32_t)(((uint32_t)(s->skewAmount + 0x10000) * (uint32_t)w) >> 16) - w;
 	extra = (extra + 1) & ~1;
-	Bmp_Alloc(&s->skewCache, w + extra, src->h, src->mode);
+	if(!Bmp_Alloc(&s->skewCache, w + extra, src->h, src->mode)) { return; }
 	Blit_Skew(&s->skewCache, src, s->skewOn, s->skewArg, s->skewAmount);
 }
 
@@ -1118,13 +1147,7 @@ void Sprite_ProjectPosition(Sprite_t* s)
 	s->subY = y & 0xffff;
 }
 
-/* The rectangle to dirty for a bitmap-space rectangle `in` ("90 53").
- * Modes 0, 1 and 3 pass it on unchanged (the sprite position is not added:
- * the original offsets by its local rectangle, which starts at 0); modes 2
- * and 4 return 0 (invalidate everything); mode 5 maps the rectangle through
- * the current transform and returns 1.  The mode 5 arithmetic reproduces
- * the original on purpose: it builds the vertical extent from the x
- * position and the x scale (an off-by-one in its stack offsets). */
+// Gfx_AddDirty takes screen coordinates. A skew can move each row differently.
 int Sprite_MapUpdateRect(Sprite_t* s, Rect_t* out, const Rect_t* in)
 {
 	switch(s->mode)
@@ -1133,36 +1156,35 @@ int Sprite_MapUpdateRect(Sprite_t* s, Rect_t* out, const Rect_t* in)
 		case 1:
 		case 3:
 		{
-			Rect_t lr;
-			s->obj.vt->localRect(&s->obj, &lr);
-			out->r = in->r + lr.l;
-			out->b = in->b + lr.t;
-			out->l = in->l + lr.l;
-			out->t = in->t + lr.t;
-			return 1;
+			int32_t pos[2];
+            s->obj.vt->getDrawPos(&s->obj,pos);
+            *out=*in;
+            Rect_Offset(out,pos[0],pos[1]);
+            return 1;
 		}
 		case 5:
 		{
-			Bmp_t b;
-			int32_t fp[4], scale, centre[2], cAngle, cSx, cSy, skew, outW, outH, anchor[2], pos[2], ax;
-			if(!SpGetInfo(&b, s->bmp1))
-				return 0;
-			DispObj_EffFixedPos(&s->obj, fp); // with the "91 37" / "92 37" offsets of 1.69/472 on
-			ProjectScale(&scale, fp[2], SpProjDist(s));
-			Sprite_Animate(s, centre, &cAngle, &cSx, &cSy, s->ox, s->oy, s->angle, scale, scale);
-			centre[0] -= (int32_t)((uint32_t)in->l << 16);
-			centre[1] -= (int32_t)((uint32_t)in->t << 16);
-			skew = (uint32_t)s->skewOn > 0 ? s->skewAmount : 0;
-			Sprite_BoundsProjected(&outW, &outH, anchor, in->r - in->l + 1, in->b - in->t + 1, skew,
-				centre[0], centre[1], cAngle, cSx, cSy, fp[0], fp[1]);
-			DispObj_GetDrawPos(&s->obj, pos);
-			ax = pos[0] - anchor[0];
-			out->l = ax - (int32_t)((uint32_t)cSx >> 16);
-			out->r = ax + outW - 1;
-			ax = pos[0] - anchor[1]; // sic: pos[0], see above
-			out->t = ax - (int32_t)((uint32_t)(cSx - 1) >> 17);
-			out->b = (int32_t)((uint32_t)cSy >> 17) + ax + cSx - 1;
-			return 1;
+			int32_t pos[2], anchor[2], w, h;
+            if(s->skewOn && s->skewAmount) return 0;
+            if(Sprite_PlainProjection(s)) {
+                s->obj.vt->getDrawPos(&s->obj,pos);
+                *out=*in;
+                Rect_Offset(out,pos[0],pos[1]);
+                return 1;
+            }
+            // Use the current transform. Re-running animation here can advance it.
+            int32_t ox=(int32_t)((uint32_t)s->curOx-((uint32_t)in->l<<16));
+            int32_t oy=(int32_t)((uint32_t)s->curOy-((uint32_t)in->t<<16));
+            Sprite_BoundsProjected(&w,&h,anchor,in->r-in->l+1,in->b-in->t+1,0,
+                ox,oy,s->curAngle,s->curSx,s->curSy,0,0);
+            DispObj_GetDrawPos(&s->obj,pos);
+            int64_t sx=s->curSx,sy=s->curSy;
+            int pad=1+(int)(((sx<0?-sx:sx)+(sy<0?-sy:sy))>>16);
+            out->l=pos[0]-anchor[0]-pad;
+            out->t=pos[1]-anchor[1]-pad;
+            out->r=pos[0]-anchor[0]+w-1+pad;
+            out->b=pos[1]-anchor[1]+h-1+pad;
+            return 1;
 		}
 		default:
 			return 0;
@@ -1193,7 +1215,7 @@ static int SpMask(Sprite_t* s, Bmp_t* mask, const Rect_t* local, int* owned)
 			return 0;
 		s->obj.vt->getDrawPos(&s->obj, pos);
 		m->obj.vt->getDrawPos(&m->obj, mpos);
-		Bmp_Alloc(mask, lw, lh, PM_GRAY8);
+		if(!Bmp_Alloc(mask, lw, lh, PM_GRAY8)) { return 0; }
 		memset(mask->pixels, 0, (size_t)mask->pitch * (size_t)mask->h);
 		Bmp_Blit(mask, mpos[0] - pos[0] - local->l, mpos[1] - pos[1] - local->t, &pic, 0x80, 0);
 		*owned = 1;
@@ -1274,7 +1296,8 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 	// mode 5 is mode 0 or (with a second bitmap) mode 1
 	if(mode == 2)
 	{
-		if(s->curAngle == 0 && s->curSx == 0x10000 && s->curSy == 0x10000)
+		if(s->curAngle == 0 && s->curSx == 0x10000 && s->curSy == 0x10000 &&
+            (int64_t)s->anchorX*65536==s->curOx && (int64_t)s->anchorY*65536==s->curOy)
 			mode = 0;
 	}
 	else if(mode == 3)
@@ -1284,9 +1307,8 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 	}
 	else if(mode == 5)
 	{
-		if(s->curAngle == 0 && s->curSx == 0x10000 && s->curSy == 0x10000 && s->subX == 0 &&
-			s->subY == 0 && !(s->skewOn != 0 && s->skewAmount != 0))
-			mode = s->bmp2 != -1;
+		if(Sprite_PlainProjection(s))
+            mode = s->bmp2 != -1;
 	}
 	else if((uint32_t)mode > 5)
 	{
@@ -1300,7 +1322,7 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 				return;
 			if(s->mode != 3 && SpMask(s, &mask, local, &maskOwned)) // a finished wipe is never masked
 			{
-				Bmp_Alloc(&tmp, lw, lh, a.mode);
+				if(!Bmp_Alloc(&tmp, lw, lh, a.mode)) { if(maskOwned) Bmp_Free(&mask); return; }
 				Bmp_Crop(&a, local);
 				Blit_Copy(&tmp, &a);
 				FinishMasked(s, dst, local, &tmp, &mask, maskOwned, effect, level);
@@ -1317,7 +1339,7 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 				return;
 			if(SpMask(s, &mask, local, &maskOwned))
 			{
-				Bmp_Alloc(&tmp, lw, lh, a.mode);
+				if(!Bmp_Alloc(&tmp, lw, lh, a.mode)) { if(maskOwned) Bmp_Free(&mask); return; }
 				Bmp_Crop(&a, local);
 				Bmp_Crop(&b, local);
 				Blit_CrossfadeTo(&tmp, &a, &b, s->mixRatio);
@@ -1328,7 +1350,7 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 			Bmp_Crop(&b, local);
 			if(!DirectEffect(effect))
 			{
-				Bmp_Alloc(&tmp, a.w, a.h, a.mode);
+				if(!Bmp_Alloc(&tmp, a.w, a.h, a.mode)) { return; }
 				Blit_CrossfadeTo(&tmp, &a, &b, s->mixRatio);
 				Bmp_BlitEffect(dst, &tmp, effect, level);
 				Bmp_Free(&tmp);
@@ -1346,14 +1368,14 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 				return;
 			if(SpMask(s, &mask, local, &maskOwned))
 			{
-				Bmp_Alloc(&tmp, lw, lh, a.mode);
+				if(!Bmp_Alloc(&tmp, lw, lh, a.mode)) { if(maskOwned) Bmp_Free(&mask); return; }
 				Blit_XformCopy(&tmp, x16, y16, &a, s->curOx, s->curOy, s->curAngle, s->curSx, s->curSy, 0, s->smooth);
 				FinishMasked(s, dst, local, &tmp, &mask, maskOwned, effect, level);
 				return;
 			}
 			if(!DirectEffect(effect))
 			{
-				Bmp_Alloc(&tmp, lw, lh, a.mode);
+				if(!Bmp_Alloc(&tmp, lw, lh, a.mode)) { return; }
 				Blit_XformCopy(&tmp, x16, y16, &a, s->curOx, s->curOy, s->curAngle, s->curSx, s->curSy, 0, s->smooth);
 				Bmp_BlitEffect(dst, &tmp, effect, level);
 				Bmp_Free(&tmp);
@@ -1371,7 +1393,7 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 			Bmp_Crop(&b, local);
 			if(!DirectEffect(effect))
 			{
-				Bmp_Alloc(&tmp, a.w, a.h, a.mode);
+				if(!Bmp_Alloc(&tmp, a.w, a.h, a.mode)) { return; }
 				Blit_GrayWipeTo(&tmp, &a, &b, s->wipeMode, prog);
 				Bmp_BlitEffect(dst, &tmp, effect, level);
 				Bmp_Free(&tmp);
@@ -1410,8 +1432,25 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 				src = &s->skewCache;
 			}
 			else if(s->bmp2 != -1)
-			{
-				src = &s->mixCache;
+            {
+                #ifdef __SWITCH__
+                if(!SpCurrent(&a,s->bmp1,s->gen1) || !SpCurrent(&b,s->bmp2,s->gen2)) return;
+                if(SampleVisiblePair(s,&a) && a.w==b.w && a.h==b.h && a.mode==b.mode) {
+                    int masked=SpMask(s,&mask,local,&maskOwned);
+                    int copy=masked || !DirectEffect(effect) || dst->mode!=PM_RGB32;
+                    if(copy && !Bmp_Alloc(&tmp,lw,lh,a.mode)) {
+                        if(masked && maskOwned) Bmp_Free(&mask);
+                        return;
+                    }
+                    Blit_SamplePair(copy?&tmp:dst,&a,&b,s->mixRatio,x16,y16,cx,cy,
+                        s->curAngle,s->curSx,s->curSy,copy?0:level,copy);
+                    if(masked) FinishMasked(s,dst,local,&tmp,&mask,maskOwned,effect,level);
+                    else if(copy) {Bmp_BlitEffect(dst,&tmp,effect,level);Bmp_Free(&tmp);}
+                    return;
+                }
+#endif
+                if(!s->mixCache.pixels) Sprite_RebuildMix(s);
+                src = &s->mixCache;
 			}
 			else
 			{
@@ -1423,7 +1462,7 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 				return; // a cache that could not be built
 			if(SpMask(s, &mask, local, &maskOwned))
 			{
-				Bmp_Alloc(&tmp, lw, lh, src->mode);
+				if(!Bmp_Alloc(&tmp, lw, lh, src->mode)) { if(maskOwned) Bmp_Free(&mask); return; }
 				Blit_XformCopy(&tmp, x16, y16, src, cx, cy, s->curAngle, s->curSx, s->curSy, 0, s->smooth);
 				FinishMasked(s, dst, local, &tmp, &mask, maskOwned, effect, level);
 				return;
@@ -1433,7 +1472,7 @@ static void Sprite_Draw(DispObj_t* o, Bmp_t* dst, const Rect_t* local, uint32_t 
 				Blit_Xform(dst, x16, y16, src, cx, cy, s->curAngle, s->curSx, s->curSy, level, s->smooth);
 				return;
 			}
-			Bmp_Alloc(&tmp, lw, lh, src->mode);
+			if(!Bmp_Alloc(&tmp, lw, lh, src->mode)) { return; }
 			Blit_XformCopy(&tmp, x16, y16, src, cx, cy, s->curAngle, s->curSx, s->curSy, 0, s->smooth);
 			Bmp_BlitEffect(dst, &tmp, effect, level);
 			Bmp_Free(&tmp);

@@ -38,6 +38,7 @@
 
 // ---- wide.c: the engine's strings as UTF-16 and back -----------------------
 #define WIN32_CP_SJIS 932   // the code page of the engine's strings
+#define WIN32_CP_GBK 936    // the code page of the Chinese-patched games' strings (OS_SetTextEncoding(TEXT_GBK))
 #define WIN32_WPATH   0x400 // UTF-16 units of a converted path or short text on the stack
 
 /* An engine string - text or a path: Shift-JIS, in UTF-8 text mode

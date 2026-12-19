@@ -32,6 +32,7 @@ void Input_ClearStates(void);   // everything but the counters
 void KeyState_Clear(void);      // everything, the counters too
 void Input_Flush(void);         // "80 16"
 int Input_CheckSkip(void);      // "80 17": the skip function is active
+int Input_IsSkippingNow(void);  // non-mutating check: skip latch or skip key held
 uint32_t InputSerial_Get(void); // "80 13": bumped on every input message
 void InputSerial_Bump(void);
 

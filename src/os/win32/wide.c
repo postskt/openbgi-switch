@@ -48,6 +48,12 @@ static int CharBytes(const uint8_t* s, int left, int* utf8)
 			return n;
 		}
 	}
+	if(gOsTextGbk)
+	{
+		if(left >= 2 && s[0] >= 0x81 && s[0] <= 0xfe && s[1])
+			return 2;
+		return 1;
+	}
 	if(left >= 2 && OsCommon_SjisIsLead(s[0]) && s[1])
 		return 2;
 	return 1;
@@ -65,7 +71,7 @@ static int ConvRun(const char* s, int len, WCHAR* out, int cap)
 		return 0;
 	if(!gOsTextUtf8)
 	{
-		int n = MultiByteToWideChar(WIN32_CP_SJIS, 0, s, len, out, cap);
+		int n = MultiByteToWideChar(gOsTextGbk ? WIN32_CP_GBK : WIN32_CP_SJIS, 0, s, len, out, cap);
 		if(n > 0)
 			return n;
 	}
@@ -91,7 +97,7 @@ static int ConvRun(const char* s, int len, WCHAR* out, int cap)
 		}
 		else
 		{
-			wn = MultiByteToWideChar(WIN32_CP_SJIS, 0, (const char*)u, n, w, 2);
+			wn = MultiByteToWideChar(gOsTextGbk ? WIN32_CP_GBK : WIN32_CP_SJIS, 0, (const char*)u, n, w, 2);
 			if(wn <= 0)
 			{ // no code page 932 on this system: ASCII still means itself
 				w[0] = (WCHAR)(u[0] < 0x80 ? u[0] : 0xfffd);
@@ -310,14 +316,14 @@ int Win32_FromWide(const WCHAR* w, char* out, int n)
 
 int Win32_TextFromWide(const WCHAR* w, char* out, int n)
 {
-	return FromWideCp(gOsTextUtf8 ? CP_UTF8 : WIN32_CP_SJIS, w, out, n);
+	return FromWideCp(gOsTextUtf8 ? CP_UTF8 : gOsTextGbk ? WIN32_CP_GBK : WIN32_CP_SJIS, w, out, n);
 }
 
 int Win32_TextBytes(const WCHAR* w, int units)
 {
 	if(units <= 0)
 		return 0;
-	return WideCharToMultiByte(gOsTextUtf8 ? CP_UTF8 : WIN32_CP_SJIS, 0, w, units, NULL, 0, NULL, NULL);
+	return WideCharToMultiByte(gOsTextUtf8 ? CP_UTF8 : gOsTextGbk ? WIN32_CP_GBK : WIN32_CP_SJIS, 0, w, units, NULL, 0, NULL, NULL);
 }
 
 int Win32_PathFromWide(const WCHAR* w, char* out, int n)

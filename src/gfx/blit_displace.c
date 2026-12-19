@@ -291,15 +291,100 @@ static void BoxBlur(Bmp_t* dst, const Bmp_t* src, int level, int clamp)
  * pads with black, 1 repeats the edge; `level` is the half width.  0 ok,
  * 0xe unknown type, 3 level above 0x100, 0xf mode / size mismatch.  Only
  * 32-bit pictures are drawn; other matching modes return 0 untouched. */
+static void BoxBlurFast2x(Bmp_t* dst, const Bmp_t* src, int level, int clamp)
+{
+	int sw = src->w, sh = src->h;
+	int dw = sw / 2, dh = sh / 2;
+	int dlevel = level / 2;
+	int n, half, shift, q, y, x, i;
+	uint32_t* dsRow;
+	uint32_t* tmp;
+	if(dw <= 1 || dh <= 1 || dlevel <= 0)
+	{
+		Blit_Copy(dst, src);
+		return;
+	}
+	if(dlevel >= 0x100)
+		dlevel = 0xff;
+	n = 2 * dlevel + 1;
+	half = n >> 1;
+	shift = n < 0x40 ? 0 : (n < 0x80 ? 1 : 2);
+	q = (0x10003 / n) & 0xffff;
+	dsRow = (uint32_t*)BGI_Alloc((size_t)dw * 4);
+	tmp = (uint32_t*)BGI_Alloc((size_t)dw * 4);
+	for(y = 0; y < dh; y++)
+	{
+		const uint32_t* s0 = (const uint32_t*)ROW(src, y * 2);
+		int sum[4] = {0, 0, 0, 0};
+		for(x = 0; x < dw; x++)
+			dsRow[x] = s0[x * 2];
+		for(i = -half; i < -half + n; i++)
+		{
+			int idx = i;
+			if(clamp)
+				idx = idx < 0 ? 0 : (idx >= dw ? dw - 1 : idx);
+			else if(idx < 0 || idx >= dw)
+				continue;
+			{
+				uint32_t p = dsRow[idx];
+				for(int c = 0; c < 4; c++)
+					sum[c] += ((p >> (c * 8)) & 0xff) >> shift;
+			}
+		}
+		for(x = 0; x < dw; x++)
+		{
+			int out = 0, c, idx;
+			for(c = 0; c < 4; c++)
+				out |= Sat8((((int16_t)sum[c] * q) >> 16) << shift) << (c * 8);
+			tmp[x] = (uint32_t)out;
+			idx = x - half;
+			if(clamp ? 1 : idx >= 0)
+			{
+				uint32_t p = dsRow[idx < 0 ? 0 : idx];
+				for(c = 0; c < 4; c++)
+					sum[c] -= ((p >> (c * 8)) & 0xff) >> shift;
+			}
+			idx = x + half + 1;
+			if(clamp ? 1 : idx < dw)
+			{
+				uint32_t p = dsRow[idx >= dw ? dw - 1 : idx];
+				for(c = 0; c < 4; c++)
+					sum[c] += ((p >> (c * 8)) & 0xff) >> shift;
+			}
+		}
+		for(int ry = 0; ry < 2 && (y * 2 + ry) < sh; ry++)
+		{
+			uint32_t* d = (uint32_t*)ROW(dst, y * 2 + ry);
+			for(x = 0; x < dw; x++)
+			{
+				uint32_t v = tmp[x];
+				d[x * 2] = v;
+				d[x * 2 + 1] = v;
+			}
+			if(sw & 1)
+				d[sw - 1] = tmp[dw - 1];
+		}
+	}
+	if(sh & 1)
+		memcpy(ROW(dst, sh - 1), ROW(dst, sh - 2), (size_t)sw * 4);
+	BGI_Free(tmp);
+	BGI_Free(dsRow);
+}
+
 int Blit_Gradient(Bmp_t* dst, const Bmp_t* src, int type, int level)
 {
-	if(type != 0 && type != 1)
+	if((uint32_t)type > 5)
 		return 0xe;
 	if((unsigned)level > 0x100u)
 		return 3;
 	if(dst->mode != src->mode || dst->w != src->w || dst->h != src->h)
 		return 0xf;
 	if(src->mode == PM_RGB32 || src->mode == PM_ARGB32)
-		BoxBlur(dst, src, level, type);
+	{
+		if(src->w >= 1280 && src->h >= 720 && level > 1)
+			BoxBlurFast2x(dst, src, level, type & 1);
+		else
+			BoxBlur(dst, src, level, type & 1);
+	}
 	return 0;
 }

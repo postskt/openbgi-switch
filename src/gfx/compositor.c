@@ -18,6 +18,57 @@
  * processes the screen): the frame is then painted as one job.
  */
 #include "bgi/gfx/compositor.h"
+#ifdef __SWITCH__
+#include <switch/kernel/thread.h>
+#include <switch/kernel/mutex.h>
+#include <switch/kernel/condvar.h>
+#include <switch/kernel/svc.h>
+
+typedef struct SwitchPool
+{
+	WorkerPool_t base;
+	Mutex jobLock;
+	Mutex syncLock;
+	CondVar cvStart;
+	CondVar cvDone;
+	Thread workers[2];
+	int stop;
+	int gen;
+	int active;
+	int created;
+} SwitchPool_t;
+
+static void SwitchPool_WorkerThread(void* arg)
+{
+	SwitchPool_t* sp = (SwitchPool_t*)arg;
+	int seenGen = 0;
+	for(;;)
+	{
+		mutexLock(&sp->syncLock);
+		while(!sp->stop && sp->gen == seenGen)
+			condvarWait(&sp->cvStart, &sp->syncLock);
+		if(sp->stop)
+		{
+			mutexUnlock(&sp->syncLock);
+			break;
+		}
+		seenGen = sp->gen;
+		PoolFn_t fn = sp->base.fn;
+		void* farg = sp->base.arg;
+		mutexUnlock(&sp->syncLock);
+
+		if(fn)
+			while(fn(farg))
+				;
+
+		mutexLock(&sp->syncLock);
+		sp->active--;
+		if(sp->active == 0)
+			condvarWakeAll(&sp->cvDone);
+		mutexUnlock(&sp->syncLock);
+	}
+}
+#endif
 
 // ========================================================================
 // worker pool
@@ -25,17 +76,65 @@
 
 WorkerPool_t* WorkerPool_New(int threads)
 {
+#ifdef __SWITCH__
+	(void)threads;
+	extern void Blit_InitInvTables(void);
+	Blit_InitInvTables();
+	SwitchPool_t* sp = (SwitchPool_t*)BGI_Calloc(sizeof(SwitchPool_t));
+	sp->base.threads = 3;
+	mutexInit(&sp->jobLock);
+	mutexInit(&sp->syncLock);
+	condvarInit(&sp->cvStart);
+	condvarInit(&sp->cvDone);
+	s32 prio = 0x2C;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	s32 curCore = (s32)svcGetCurrentProcessorNumber();
+	int ok = 1;
+	for(int i = 0; i < 2; i++)
+	{
+		s32 targetCore = (curCore + 1 + i) % 3;
+		if(threadCreate(&sp->workers[i], SwitchPool_WorkerThread, sp, NULL, 0x20000, prio, targetCore) != 0)
+		{
+			ok = 0;
+			break;
+		}
+		threadStart(&sp->workers[i]);
+		sp->created++;
+	}
+	if(!ok && sp->created == 0)
+		sp->base.threads = 1;
+	return &sp->base;
+#else
 	WorkerPool_t* p = (WorkerPool_t*)BGI_Alloc(sizeof *p);
 	p->threads = threads;
 	p->fn = NULL;
 	p->arg = NULL;
 	p->running = 0;
 	return p;
+#endif
 }
 
 void WorkerPool_Delete(WorkerPool_t* p)
 {
+#ifdef __SWITCH__
+	if(!p) return;
+	SwitchPool_t* sp = (SwitchPool_t*)p;
+	if(sp->created > 0)
+	{
+		mutexLock(&sp->syncLock);
+		sp->stop = 1;
+		condvarWakeAll(&sp->cvStart);
+		mutexUnlock(&sp->syncLock);
+		for(int i = 0; i < sp->created; i++)
+		{
+			threadWaitForExit(&sp->workers[i]);
+			threadClose(&sp->workers[i]);
+		}
+	}
+	BGI_Free(sp);
+#else
 	BGI_Free(p);
+#endif
 }
 
 void WorkerPool_SetCallback(WorkerPool_t* p, PoolFn_t fn, void* arg)
@@ -44,30 +143,69 @@ void WorkerPool_SetCallback(WorkerPool_t* p, PoolFn_t fn, void* arg)
 	p->arg = arg;
 }
 
-/* Run the callback until it returns 0.  The original wakes its threads and
- * lets every one of them, including the caller, call fn(arg) until it
- * returns 0; running them one after another on this thread consumes the
- * same job queue in order and paints the same pixels, because jobs never
- * overlap.  `parallel` is only recorded in `running`. */
 void WorkerPool_Run(WorkerPool_t* p, int parallel)
 {
+#ifdef __SWITCH__
+	SwitchPool_t* sp = (SwitchPool_t*)p;
+	p->running = (parallel && sp->created > 0) ? 1 : 0;
+	if(p->running)
+	{
+		mutexLock(&sp->syncLock);
+		sp->gen++;
+		sp->active = sp->created;
+		condvarWakeAll(&sp->cvStart);
+		mutexUnlock(&sp->syncLock);
+		if(p->fn)
+			while(p->fn(p->arg))
+				;
+		mutexLock(&sp->syncLock);
+		while(sp->active > 0)
+			condvarWait(&sp->cvDone, &sp->syncLock);
+		mutexUnlock(&sp->syncLock);
+	}
+	else if(p->fn)
+	{
+		while(p->fn(p->arg))
+			;
+	}
+	p->running = 0;
+#else
 	p->running = parallel;
 	if(p->fn)
 		while(p->fn(p->arg))
 			;
 	p->running = 0;
+#endif
 }
 
 // take the job-queue lock; returns whether one was taken (nothing to lock on one thread)
 int WorkerPool_Lock(WorkerPool_t* p)
 {
+#ifdef __SWITCH__
+	if(p->threads > 1 && p->running)
+	{
+		SwitchPool_t* sp = (SwitchPool_t*)p;
+		mutexLock(&sp->jobLock);
+		return 1;
+	}
+	return 0;
+#else
 	return p->threads > 1 && p->running;
+#endif
 }
 
 void WorkerPool_Unlock(WorkerPool_t* p, int locked)
 {
+#ifdef __SWITCH__
+	if(locked)
+	{
+		SwitchPool_t* sp = (SwitchPool_t*)p;
+		mutexUnlock(&sp->jobLock);
+	}
+#else
 	(void)p;
 	(void)locked;
+#endif
 }
 
 // ========================================================================
@@ -546,7 +684,7 @@ int Compositor_Render(Compositor_t* c, Rect_t* outRects)
 		outRects[count] = d->r;
 	}
 	c->jobCount = total;
-	c->jobs = (BandJob_t*)BGI_Alloc((size_t)(total ? total : 1) * sizeof(BandJob_t));
+	c->jobs = (BandJob_t*)BGI_Alloc((size_t)(total > 3 ? total : 3) * sizeof(BandJob_t));
 	c->nextJob = 0;
 	// room for one band per screen row, the most any rectangle can split into
 	bands = (Rect_t*)BGI_Alloc((size_t)(c->screen->screen.b - c->screen->screen.t + 1) * sizeof(Rect_t) + sizeof(Rect_t));
@@ -567,6 +705,19 @@ int Compositor_Render(Compositor_t* c, Rect_t* outRects)
 			c->jobs[k].minKey = keys[i];
 			k++;
 		}
+	}
+	if(k == 1 && (c->jobs[0].r.b - c->jobs[0].r.t + 1) >= 64)
+	{
+		Rect_t r0 = c->jobs[0].r;
+		uint32_t mk = c->jobs[0].minKey;
+		int32_t h = r0.b - r0.t + 1;
+		int32_t h1 = h / 3, h2 = (h * 2) / 3;
+		c->jobs[0].r = (Rect_t){r0.l, r0.t, r0.r, r0.t + h1 - 1};
+		c->jobs[1].r = (Rect_t){r0.l, r0.t + h1, r0.r, r0.t + h2 - 1};
+		c->jobs[1].minKey = mk;
+		c->jobs[2].r = (Rect_t){r0.l, r0.t + h2, r0.r, r0.b};
+		c->jobs[2].minKey = mk;
+		c->jobCount = 3;
 	}
 	Compositor_RunJobs(c, 1);
 	BGI_Free(counts);

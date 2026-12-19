@@ -358,11 +358,16 @@ static int Opcode_Sys_Galloc(Thread_t* t) // 80 20: size → p
 	return 0;
 }
 
-// free a block of "80 20"; a pointer that is not one is a script error
+// free a block of "80 20"; a pointer that is not one is a script error.
+// A null pointer frees nothing and answers 1 (the C free(NULL) convention):
+// the scripts free cleanup pairs whose allocations were skipped when the
+// probed values were zero (Yubisaki Connection's userdata._bp does).
 static int Opcode_Sys_Gfree(Thread_t* t) // 80 21: p → ok
 {
 	uint32_t p = Thread_Pop(t);
-	int ok = GFree(p);
+	int ok = 1;
+	if(p)
+		ok = GFree(p);
 	if(!ok)
 		SYS_ERROR(t, MSG_GFREE_BAD_ADDRESS, p);
 	Thread_Push(t, (uint32_t)ok);
@@ -385,41 +390,61 @@ static int Opcode_Sys_CountFiles(Thread_t* t) // 80 24: pattern, recurse → n
  * consecutive NUL-terminated strings while they fit.  Pushes the number of
  * names found, or -1 when the buffer was too small for all of them.
  */
-static int Opcode_Sys_ListFiles(Thread_t* t) // 80 25: buf, bufSize, pattern, recurse, max → n
+static int Opcode_Sys_ListFiles(Thread_t* t) // 80 25: buf, bufSize, pattern, recurse, max → totalBytes (if buf==NULL) or count
 {
 	uint32_t max = Thread_Pop(t);
 	uint32_t recurse = Thread_Pop(t);
 	const char* pattern = (const char*)PopPtr(t);
 	uint32_t bufSize = Thread_Pop(t);
 	char* buf = (char*)PopPtr(t);
-	char** names = (char**)BGI_Alloc(max * sizeof(char*));
-	uint32_t i, found;
+	void* origBuf = buf;
+	uint32_t cap = (max == 0) ? 4096u : max;
+	char** names = (char**)BGI_Alloc(cap * sizeof(char*));
+	uint32_t i, found, totalBytes = 0;
 	int fits = 1;
 
-	for(i = 0; i < max; i++)
+	for(i = 0; i < cap; i++)
 		names[i] = (char*)BGI_Alloc(0x104);
-	found = (uint32_t)FindFiles(names, pattern, (int)recurse, NULL, (int)max);
+	found = (uint32_t)FindFiles(names, pattern, (int)recurse, NULL, (int)cap);
 
-	for(i = 0; i < max; i++)
+	for(i = 0; i < cap; i++)
 	{
-		if(i < found && fits)
+		if(i < found)
 		{
 			uint32_t len = (uint32_t)strlen(names[i]) + 1;
-			if(len <= bufSize)
+			totalBytes += len;
+			if(buf && fits)
 			{
-				memcpy(buf, names[i], len);
-				buf += len;
-				bufSize -= len;
-			}
-			else
-			{
-				fits = 0;
+				if(len <= bufSize)
+				{
+					memcpy(buf, names[i], len);
+					buf += len;
+					bufSize -= len;
+				}
+				else
+				{
+					fits = 0;
+				}
 			}
 		}
 		BGI_Free(names[i]);
 	}
 	BGI_Free(names);
-	Thread_Push(t, fits ? found : 0xffffffffu);
+	uint32_t retVal = (origBuf == NULL) ? totalBytes : (fits ? found : 0xffffffffu);
+	if(pattern && strstr(pattern, "data06"))
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		static int s_lfLogs = 0;
+		if(s_lfLogs < 5)
+		{
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf), "[ListFiles] pat=%s buf=%p found=%u bytes=%u -> %u",
+				pattern, origBuf, (unsigned)found, (unsigned)totalBytes, (unsigned)retVal);
+			OsSwitch_BootLog(lbuf);
+			s_lfLogs++;
+		}
+	}
+	Thread_Push(t, retVal);
 	return 0;
 }
 
@@ -617,12 +642,45 @@ static int IsDiscMarker(const char* arc, const char* name)
 	return 1;
 }
 
+static int ContainsUrCaseInsensitive(const char* s)
+{
+	if(!s) return 0;
+	for(; s[0] && s[1]; s++)
+	{
+		if((s[0] == 'u' || s[0] == 'U') && (s[1] == 'r' || s[1] == 'R'))
+			return 1;
+	}
+	return 0;
+}
+
 static int Opcode_Sys_FileExists(Thread_t* t) // 80 34: arc, name → f
 {
 	const char* name = (const char*)PopPtr(t);
 	const char* arc = (const char*)PopPtr(t);
 	int found = FileExists(arc, name);
-	Thread_Push(t, found && IsDiscMarker(arc, name) ? 0u : (uint32_t)found); // (said only when there is one)
+	uint32_t res = (found && IsDiscMarker(arc, name)) ? 0u : (uint32_t)found; // (said only when there is one)
+	static int s_bsExistsLogs = 0;
+	if(s_bsExistsLogs < 12 && ContainsUrCaseInsensitive(name))
+	{
+		extern void OsSwitch_BootLog(const char* msg);
+		uint32_t opIP = Thread_CurOpIP(t);
+		ModuleNode_t* m = t->modules;
+		const char* modName = "(none)";
+		uint32_t modOff = opIP;
+		char lbuf[192];
+		while(m && m->base > opIP)
+			m = m->next;
+		if(m)
+		{
+			modName = m->name ? m->name : "(null)";
+			modOff = opIP - m->base;
+		}
+		snprintf(lbuf, sizeof(lbuf), "[BSExists] mod=%s ip=0x%X arc=%s name=%s -> %u",
+			modName, (unsigned)modOff, arc ? arc : "(null)", name ? name : "(null)", (unsigned)res);
+		OsSwitch_BootLog(lbuf);
+		s_bsExistsLogs++;
+	}
+	Thread_Push(t, res);
 	return 0;
 }
 
@@ -1037,7 +1095,7 @@ static int Opcode_Sys_SetDisplayMode(Thread_t* t) // 80 60: sizeIdx, pixelMode, 
 	uint32_t fullscreen = Thread_Pop(t), pixelMode = Thread_Pop(t), sizeIdx = Thread_Pop(t);
 	if(pixelMode >= 2)
 		ScriptError(MSG_BAD_PIXEL_MODE, t);
-	if(sizeIdx >= (gEngine->gen >= GEN_1_494 ? 8u : 4u)) // the size table has eight entries from 1.494 on, four before
+	if(sizeIdx >= (gEngine->gen >= GEN_1_670 ? 16u : (gEngine->gen >= GEN_1_494 ? 8u : 4u))) // the size table has 16 entries from 1.670 on, 8 from 1.494, 4 before
 		ScriptError(MSG_BAD_SCREEN_SIZE, t);
 	SetDisplayMode((int)sizeIdx, (int)pixelMode, (int)fullscreen);
 	return 0;
@@ -1283,6 +1341,12 @@ static int Opcode_Sys_Load(Thread_t* t) // 80 79: slot → code
 	uint32_t slot;
 	memcpy(keep, gGlobalMem, sizeof keep);
 	slot = Thread_Pop(t);
+	{
+		extern void Sound_StopAll(void);
+		extern void OsSwitch_AudioStopAll(void);
+		Sound_StopAll();
+		OsSwitch_AudioStopAll();
+	}
 	Thread_Push(t, (uint32_t)SaveLoad((int)slot));
 	memcpy(gGlobalMem, keep, sizeof keep);
 	return 0;
@@ -1316,8 +1380,16 @@ static int Opcode_Sys_GdbLoad(Thread_t* t) // 80 80 (.. 1.69 build 444): → cod
 	uint32_t r = GlobalDB_Load();
 	if(r == 0x80000002u)
 	{
+#ifdef __SWITCH__
+		extern void OsSwitch_RemoveSaveFile(const char* rel);
+		extern void OsSwitch_BootLog(const char* msg);
+		OsSwitch_RemoveSaveFile("BGI.gdb");
+		OsSwitch_BootLog("[GdbLoad] BGI.gdb corrupt/incompatible -> removed from active savesDir & fallback r=1");
+		r = 1;
+#else
 		ScriptError(MSG_GDB_CORRUPT, t);
 		r = 2;
+#endif
 	}
 	else if(r == 0x80000001u)
 	{
@@ -1336,7 +1408,13 @@ static int Opcode_Sys_GdbLoad_472(Thread_t* t) // 80 80 (1.69 build 472 on): →
 	uint32_t r = GlobalDB_Load();
 	int x, y;
 	if(r == 0x80000002u)
+	{
+#ifdef __SWITCH__
+		extern void OsSwitch_RemoveSaveFile(const char* rel);
+		OsSwitch_RemoveSaveFile("BGI.gdb");
+#endif
 		r = 2;
+	}
 	else if(r == 0x80000001u)
 		r = 1;
 	if(!SavedWindowPos_Load(&x, &y))
@@ -1390,7 +1468,28 @@ static int Opcode_Sys_SysareaRead(Thread_t* t) // 80 83: dst, offset, size →
 // register a global name (names.h); ok 1 when it is present or was added, 0 when the table is full
 static int Opcode_Sys_GnameAdd(Thread_t* t) // 80 84: name → ok
 {
-	Thread_Push(t, (uint32_t)GName_Add((const char*)PopPtr(t)));
+	const char* name = (const char*)PopPtr(t);
+	uint32_t ok = (uint32_t)GName_Add(name);
+	extern int g_traceAfterTitle;
+	if(g_traceAfterTitle)
+	{
+		static int s_op8084Logs = 0;
+		if(s_op8084Logs < 10)
+		{
+			extern void OsSwitch_BootLog(const char* msg);
+			ModuleNode_t* m = t->modules;
+			while(m && m->base > t->ip)
+				m = m->next;
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf), "[Op8084] mod=%s ip=0x%X name=%s -> %u",
+				(m && m->name) ? m->name : "?",
+				m ? (unsigned)(t->ip - m->base) : 0u,
+				name ? name : "(null)", ok);
+			OsSwitch_BootLog(lbuf);
+			s_op8084Logs++;
+		}
+	}
+	Thread_Push(t, ok);
 	return 0;
 }
 
@@ -2006,7 +2105,11 @@ static int Opcode_Sys_GetProductName(Thread_t* t) // 80 E8: buf →
  * --no-disc-check counts every game as registered) */
 static int Opcode_Sys_CheckRegistration(Thread_t* t) // 80 EC: → f
 {
+#ifdef __SWITCH__
+	Thread_Push(t, 1);
+#else
 	Thread_Push(t, (uint32_t)CheckRegistration());
+#endif
 	return 0;
 }
 
@@ -2491,11 +2594,11 @@ void Vm_Optable80Init(void)
 		{0xE3, Opcode_Sys_ShellOpen, GEN_FIRST, GEN_LAST},
 		{0xE8, Opcode_Sys_GetProductName, GEN_FIRST, GEN_LAST},
 		{0xE9, Opcode_Sys_HashFile, GEN_1_69_472, GEN_LAST},
-		{0xEC, Opcode_Sys_CheckRegistration, GEN_FIRST, GEN_1_616}, // dropped by 1.616; the numbers return in 1.636 for the plug-ins
+		{0xEC, Opcode_Sys_CheckRegistration, GEN_FIRST, GEN_1_69_444}, // FortuneArterial (1.69/444) still uses 0xEC as check_registration
 		{0xED, Opcode_Sys_ReadComap, GEN_FIRST, GEN_1_616},
 		{0xEE, Opcode_Sys_MachineKey, GEN_FIRST, GEN_1_616},
 		{0xEF, Opcode_Sys_MachineKeyXor, GEN_FIRST, GEN_1_616},
-		{0xEC, Opcode_Sys_PluginLoad, GEN_1_636, GEN_LAST},
+		{0xEC, Opcode_Sys_PluginLoad, GEN_1_69_451, GEN_LAST},
 		{0xED, Opcode_Sys_PluginFree, GEN_1_636, GEN_LAST},
 		{0xEE, Opcode_Sys_PluginCall, GEN_1_636, GEN_LAST},
 		{0xF0, Opcode_Sys_InstallDialogA, GEN_FIRST, GEN_LAST},

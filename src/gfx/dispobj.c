@@ -880,8 +880,29 @@ int Bmp_AllocIn(Bmp_t* b, PixBuf_t* buf, int w, int h, int mode)
 	b->mode = mode;
 	b->bpp = ModeBytes(mode);
 	b->pitch = b->bpp * w;
-	if((uint32_t)w > 0 && (uint32_t)h > 0)
-		b->pixels = PixBuf_Alloc(buf, (uint32_t)(b->pitch * h));
+	if(w > 0 && h > 0)
+	{
+		uint64_t total = (uint64_t)b->pitch * (uint64_t)h;
+		if(total == 0 || total > 0x8000000ull)
+		{
+			b->pixels = NULL;
+			return 0;
+		}
+#ifdef __SWITCH__
+		if(total > 0x10000000u || w > 16384 || h > 16384)
+		{
+			FILE* efp = fopen("sdmc:/bgi_oom.txt", "a");
+			if(efp)
+			{
+				fprintf(efp, "[Bmp_AllocIn] w=%d h=%d mode=%d pitch=%d n=%u ret0=%p\n",
+					w, h, mode, b->pitch, (unsigned)total, __builtin_return_address(0));
+				fflush(efp);
+				fclose(efp);
+			}
+		}
+#endif
+		b->pixels = PixBuf_Alloc(buf, (uint32_t)total);
+	}
 	else
 		b->pixels = NULL;
 	return b->pixels != NULL;

@@ -131,7 +131,7 @@ int Blit_Rotate(Bmp_t* dst, const Bmp_t* src, int32_t zoom, int32_t angle, int32
 		uint32_t px = (uint32_t)startX, py = (uint32_t)startY;
 		for(x = 0; x < dst->w; x++)
 		{
-			d[x] = smooth ? SampleXY(src, px, py) : SampleNearest(src, (int32_t)px, (int32_t)py);
+			d[x] = SampleNearest(src, (int32_t)px, (int32_t)py);
 			px += (uint32_t)colX;
 			py += (uint32_t)colY;
 		}
@@ -193,7 +193,7 @@ int Blit_ScaleTo(Bmp_t* dst, const Bmp_t* src, int32_t ox, int32_t oy, int32_t f
 		uint32_t px = (uint32_t)startX, py = (uint32_t)startY;
 		for(x = 0; x < dst->w; x++)
 		{
-			d[x] = smooth ? SampleXY(src, px, py) : SampleNearest2(src, px, py);
+			d[x] = SampleNearest2(src, px, py);
 			px += (uint32_t)stepX;
 		}
 		startY += stepY;

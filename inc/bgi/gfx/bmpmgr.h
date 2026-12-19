@@ -64,6 +64,7 @@ int BmpMgr_FreeSlot(BmpMgr_t* m, int no); // "90 12": free slot `no`; 1 if it wa
 /* "90 11": allocate slot `no` as an uninitialised w x h bitmap of pixel
  * mode `mode` (0 .. 6), freeing what was there; 1 ok, 0 for an invalid
  * slot number, mode or a failed allocation (the slot is then empty) */
+int BmpMgr_AdoptRaw(BmpMgr_t* m,int no,int w,int h,int mode,uint8_t* raw);
 int BmpMgr_Create(BmpMgr_t* m, int no, int w, int h, int mode);
 int BmpMgr_GetInfo(BmpMgr_t* m, Bmp_t* out, int no);       // "90 16": the slot's descriptor into *out; 1 if the slot is in use
 int BmpMgr_SetBaseSize(BmpMgr_t* m, int no, int w, int h); // 1.529 on ("92 12"): 1 for a valid slot number

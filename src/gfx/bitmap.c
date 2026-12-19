@@ -15,7 +15,7 @@ int gBmpOption;                              // "90 0F": the composition key col
 static int gBlitSse, gBlitSse2, gBlitTuning; // the CPU switches of the original's blitter selection
 static int gBlitTablesReady;                 // Blit_InitTables was called
 
-static const int gModeBytes[6] = {2, 4, 4, 1, 4, 4}; // bytes per pixel for the modes 0 .. 5; PM_VECDIST (6, 6-byte pixels) has no entry
+static const int gModeBytes[7] = {2, 4, 4, 1, 4, 4, 6}; // bytes per pixel for modes 0 .. 6 (PM_VECDIST = 6)
 
 // ---- rectangles -----------------------------------------------------------
 
@@ -74,6 +74,8 @@ int ScreenBytesPerPixel(void)
 
 int ModeBytes(int mode)
 {
+	if((uint32_t)mode > 6u)
+		return 0;
 	return gModeBytes[mode];
 }
 
@@ -166,13 +168,14 @@ int Bmp_Alloc(Bmp_t* b, int w, int h, int mode)
 	b->h = h;
 	b->mode = mode;
 	b->bpp = ModeBytes(mode);
-	b->pitch = b->bpp * w;
-	if((uint32_t)w == 0 || (uint32_t)h == 0)
+	b->pitch=0;
+    if(w<=0 || h<=0 || !b->bpp || w>32768 || h>32768 || (uint64_t)w*h*b->bpp>0x10000000u)
 	{
 		b->pixels = NULL;
 		return 0;
 	}
-	b->pixels = (uint8_t*)BGI_Alloc((size_t)b->pitch * (size_t)h);
+	b->pitch=b->bpp*w;
+    b->pixels = (uint8_t*)BGI_Alloc((size_t)b->pitch * (size_t)h);
 	return b->pixels != NULL;
 }
 
@@ -293,39 +296,139 @@ int Bmp_Blit(Bmp_t* dst, int x, int y, const Bmp_t* src, int effect, int level)
  * views of the same size.  0 ok, 1 the pixel modes are not compatible
  * (ModesCompatible), 2 unknown effect, 3 level above 0x100.  The 0x2x
  * effects are the 0x0x ones with the level inverted. */
+#ifdef __SWITCH__
+#include <switch.h>
+static uint64_t g_profFxTicks[256];
+static uint32_t g_profFxCount[256];
+void ProfComp_Reset(void)
+{
+	memset(g_profFxTicks, 0, sizeof(g_profFxTicks));
+	memset(g_profFxCount, 0, sizeof(g_profFxCount));
+}
+void ProfComp_GetTop3Fx(uint32_t outFx[3], uint32_t outMs[3], uint32_t outCnt[3], uint32_t* outSumMs)
+{
+	uint64_t freq = armGetSystemTickFreq();
+	uint64_t sumTicks = 0;
+	int top[3] = {-1, -1, -1};
+	for(int i = 0; i < 256; i++)
+		sumTicks += g_profFxTicks[i];
+	for(int k = 0; k < 3; k++)
+	{
+		uint64_t best = 0;
+		for(int i = 0; i < 256; i++)
+		{
+			if(g_profFxTicks[i] > best && i != top[0] && i != top[1] && i != top[2])
+			{
+				best = g_profFxTicks[i];
+				top[k] = i;
+			}
+		}
+		outFx[k] = top[k] >= 0 ? (uint32_t)top[k] : 0;
+		outMs[k] = top[k] >= 0 ? (uint32_t)(g_profFxTicks[top[k]] * 1000 / freq) : 0;
+		outCnt[k] = top[k] >= 0 ? g_profFxCount[top[k]] : 0;
+	}
+	*outSumMs = (uint32_t)(sumTicks * 1000 / freq);
+}
+void ProfComp_GetTopFx(uint32_t* outFx, uint32_t* outMs, uint32_t* outCnt)
+{
+	uint64_t freq = armGetSystemTickFreq();
+	uint64_t best = 0;
+	int bestIdx = -1;
+	for(int i = 0; i < 256; i++)
+	{
+		if(g_profFxTicks[i] > best)
+		{
+			best = g_profFxTicks[i];
+			bestIdx = i;
+		}
+	}
+	if(bestIdx < 0) { *outFx = 0; *outMs = 0; *outCnt = 0; return; }
+	*outFx = (uint32_t)bestIdx;
+	*outMs = (uint32_t)(g_profFxTicks[bestIdx] * 1000 / freq);
+	*outCnt = g_profFxCount[bestIdx];
+}
+void ProfComp_Dump(uint32_t frame, uint32_t composeMs)
+{
+	static int s_compDump = 0;
+	if(s_compDump >= 25) return;
+	s_compDump++;
+	uint64_t freq = armGetSystemTickFreq();
+	int top[4] = {-1, -1, -1, -1};
+	for(int k = 0; k < 4; k++)
+	{
+		uint64_t best = 0;
+		for(int i = 0; i < 256; i++)
+		{
+			if(g_profFxTicks[i] > best && i != top[0] && i != top[1] && i != top[2] && i != top[3])
+			{
+				best = g_profFxTicks[i];
+				top[k] = i;
+			}
+		}
+	}
+	FILE* fp = ((FILE*)0);
+	if(fp)
+	{
+		fprintf(fp, "[ProfComp] frame=%u total=%ums | fx0x%02x:%ums(%ux) fx0x%02x:%ums(%ux) fx0x%02x:%ums(%ux) fx0x%02x:%ums(%ux)\n",
+			(unsigned)frame, (unsigned)composeMs,
+			top[0] >= 0 ? top[0] : 0, top[0] >= 0 ? (unsigned)(g_profFxTicks[top[0]] * 1000 / freq) : 0, top[0] >= 0 ? (unsigned)g_profFxCount[top[0]] : 0,
+			top[1] >= 0 ? top[1] : 0, top[1] >= 0 ? (unsigned)(g_profFxTicks[top[1]] * 1000 / freq) : 0, top[1] >= 0 ? (unsigned)g_profFxCount[top[1]] : 0,
+			top[2] >= 0 ? top[2] : 0, top[2] >= 0 ? (unsigned)(g_profFxTicks[top[2]] * 1000 / freq) : 0, top[2] >= 0 ? (unsigned)g_profFxCount[top[2]] : 0,
+			top[3] >= 0 ? top[3] : 0, top[3] >= 0 ? (unsigned)(g_profFxTicks[top[3]] * 1000 / freq) : 0, top[3] >= 0 ? (unsigned)g_profFxCount[top[3]] : 0);
+		fflush(fp);
+		fclose(fp);
+	}
+}
+#endif
+
 int Bmp_BlitEffect(Bmp_t* dst, const Bmp_t* src, int effect, int level)
 {
 	if(!ModesCompatible(dst->mode, src->mode))
 		return 1;
 	if((uint32_t)level > 0x100u)
 		return 3;
+#ifdef __SWITCH__
+	uint64_t pt0 = armGetSystemTick();
+#endif
+	int rc = 0;
 	switch(effect)
 	{
-		case 0x00: Blit_AlphaCopy(dst, src); return 0;
+		case 0x00: Blit_AlphaCopy(dst, src); break;
 		case 0x01:
-		case 0x20: Blit_Blend(dst, src, level); return 0;
-		case 0x02: Blit_Add(dst, src, level); return 0;
-		case 0x03: Blit_Sub(dst, src, level); return 0;
-		case 0x04: Blit_Mul(dst, src, level); return 0;
+		case 0x20: Blit_Blend(dst, src, level); break;
+		case 0x02: Blit_Add(dst, src, level); break;
+		case 0x03: Blit_Sub(dst, src, level); break;
+		case 0x04: Blit_Mul(dst, src, level); break;
 		case 0x05:
-		case 0xC0: Blit_Dim(dst, src, level); return 0;
-		case 0x06: Blit_Fx06(dst, src, level); return 0;
-		case 0x07: Blit_Fx07(dst, src, level); return 0;
-		case 0x08: Blit_Fx08(dst, src, level); return 0;
-		case 0x09: Blit_Fx09(dst, src, level); return 0;
-		case 0x21: Blit_Add(dst, src, 0x100 - level); return 0;
-		case 0x22: Blit_Sub(dst, src, 0x100 - level); return 0;
-		case 0x23: Blit_Mul(dst, src, 0x100 - level); return 0;
-		case 0x24: Blit_Fx06(dst, src, 0x100 - level); return 0;
-		case 0x25: Blit_Fx07(dst, src, 0x100 - level); return 0;
-		case 0x26: Blit_Fx08(dst, src, 0x100 - level); return 0;
-		case 0x27: Blit_Fx09(dst, src, 0x100 - level); return 0;
-		case 0x40: Blit_Punch(dst, src, level); return 0;
-		case 0x41: Blit_Fx41(dst, src); return 0;
-		case 0x80: Blit_Copy(dst, src); return 0;
-		case 0xC1: Blit_Tint(dst, src, 0xffffffu, level); return 0;
-		case 0xF0: Blit_Over(dst, src, level); return 0;
-		case 0xFF: Blit_FxFF(dst, src, level); return 0;
-		default: return 2;
+		case 0xC0: Blit_Dim(dst, src, level); break;
+		case 0x06: Blit_Fx06(dst, src, level); break;
+		case 0x07: Blit_Fx07(dst, src, level); break;
+		case 0x08: Blit_Fx08(dst, src, level); break;
+		case 0x09: Blit_Fx09(dst, src, level); break;
+		case 0x21: Blit_Add(dst, src, 0x100 - level); break;
+		case 0x22: Blit_Sub(dst, src, 0x100 - level); break;
+		case 0x23: Blit_Mul(dst, src, 0x100 - level); break;
+		case 0x24: Blit_Fx06(dst, src, 0x100 - level); break;
+		case 0x25: Blit_Fx07(dst, src, 0x100 - level); break;
+		case 0x26: Blit_Fx08(dst, src, 0x100 - level); break;
+		case 0x27: Blit_Fx09(dst, src, 0x100 - level); break;
+		case 0x40: Blit_Punch(dst, src, level); break;
+		case 0x41: Blit_Fx41(dst, src); break;
+		case 0x80: Blit_Copy(dst, src); break;
+		case 0xC1: Blit_Tint(dst, src, 0xffffffu, level); break;
+		case 0xF0: Blit_Over(dst, src, level); break;
+		case 0xFF: Blit_FxFF(dst, src, level); break;
+		default: rc = 2; break;
 	}
+#ifdef __SWITCH__
+	{
+		extern void OsSwitch_PerfAddBlitTicks(uint64_t dt);
+		uint64_t dt = armGetSystemTick() - pt0;
+		uint32_t idx = (uint32_t)effect & 0xFFu;
+		g_profFxTicks[idx] += dt;
+		g_profFxCount[idx]++;
+		OsSwitch_PerfAddBlitTicks(dt);
+	}
+#endif
+	return rc;
 }

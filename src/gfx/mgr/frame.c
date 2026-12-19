@@ -25,6 +25,13 @@
 #include "bgi/file.h"
 #include "bgi/sys.h"
 
+#if 0
+extern uint32_t OS_TicksMs(void);
+extern uint32_t g_vmFrameId;
+extern void ProfComp_GetTop3Fx(uint32_t outFx[3], uint32_t outMs[3], uint32_t outCnt[3], uint32_t* outSumMs);
+static int s_heavyCompCnt = 0;
+#endif
+
 // repaint the whole back buffer (and the scaled surface); 0 without a back buffer
 int Gfx_RenderAll(Gfx_t* g)
 {
@@ -111,7 +118,11 @@ int Gfx_Present(Gfx_t* g, OsDc_t* dc, const Rect_t* rects, int count)
 
 	if(!g->backMem)
 		return 0;
-	if(!g->scaledMem)
+	#ifdef __SWITCH__
+    extern void OsSwitch_BatchBlits(int begin);
+    OsSwitch_BatchBlits(1);
+#endif
+    if(!g->scaledMem)
 	{
 		s = BackSurface(g);
 		for(i = 0; i < (uint32_t)count; i++)
@@ -129,7 +140,10 @@ int Gfx_Present(Gfx_t* g, OsDc_t* dc, const Rect_t* rects, int count)
 			OS_BlitToWindow(dc, m.l, m.t, m.r - m.l + 1, m.b - m.t + 1, &s, m.l, m.t);
 		}
 	}
-	return 1;
+	#ifdef __SWITCH__
+    OsSwitch_BatchBlits(0);
+#endif
+    return 1;
 }
 
 // the vertical stretch factor (16.16) of each scale mode: 1.0, 0.9375, 1.2, 1.25, 1.28, 1.28

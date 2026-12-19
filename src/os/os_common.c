@@ -14,6 +14,7 @@
  */
 #include "bgi/os.h"
 #include "bgi/os_common.h"
+#include "bgi/strutil.h" // TEXT_SJIS / TEXT_UTF8 / TEXT_GBK
 
 #include <stdio.h>
 
@@ -28,11 +29,29 @@ int OsCommon_SjisIsLead(uint8_t c)
 // ---- the text encoding ("81 00") ------------------------------------------------------
 
 int gOsTextUtf8; // OS_SetTextEncoding: 1 when the script text is UTF-8
+int gOsTextGbk;  // OS_SetTextEncoding: 1 when the script text is GBK (code page 936, the Chinese-patched games)
+static int gOsGbkLocked;
+OsCommon_SjisLookup_t OsCommon_GbkLookup; // the back end's GBK table, set at start-up
 
-// "81 00" of 1.653 on: the script text is UTF-8 (1) or Shift-JIS (0); see os.h
-void OS_SetTextEncoding(int utf8)
+// "81 00" of 1.653 on, and the games.json "text" field: TEXT_UTF8 (1) / TEXT_GBK (2) / TEXT_SJIS (0); see os.h
+void OS_SetTextEncoding(int encoding)
 {
-	gOsTextUtf8 = utf8 != 0;
+	if(encoding == TEXT_GBK)
+	{
+		gOsGbkLocked = 1;
+		gOsTextUtf8 = 0;
+		gOsTextGbk = 1;
+	}
+	else if(gOsGbkLocked)
+	{
+		gOsTextUtf8 = encoding == TEXT_UTF8;
+		gOsTextGbk = 1;
+	}
+	else
+	{
+		gOsTextUtf8 = encoding == TEXT_UTF8;
+		gOsTextGbk = 0;
+	}
 }
 
 /* a well-formed UTF-8 sequence at `s` (a lead byte with its continuation
@@ -94,6 +113,12 @@ uint32_t OsCommon_CodePoint(const char* s, int len, OsCommon_SjisLookup_t lookup
 				cp = (((cp - 0xd800u) << 10) | (lo - 0xdc00u)) + 0x10000u;
 		}
 		return cp;
+	}
+	if(gOsTextGbk)
+	{
+		if(len >= 2 && u[0] >= 0x81 && u[0] <= 0xfe)
+			return OsCommon_GbkLookup ? OsCommon_GbkLookup((uint16_t)((u[0] << 8) | u[1])) : 0xfffd;
+		return u[0];
 	}
 	if(len >= 2 && OsCommon_SjisIsLead(u[0]))
 		return lookup ? lookup((uint16_t)((u[0] << 8) | u[1])) : 0xfffd;
@@ -267,17 +292,24 @@ int OsCommon_RegFileWrite(const char* file, const char* key, const char* value, 
 		}
 		fclose(f);
 	}
-	f = fopen(file, "wb");
-	if(!f)
 	{
-		free(keep);
-		return 0;
+		char tmp[1088];
+		snprintf(tmp, sizeof(tmp), "%s.tmp", file);
+		f = fopen(tmp, "wb");
+		if(!f)
+		{
+			free(keep);
+			return 0;
+		}
+		if(keep)
+			fwrite(keep, 1, keepLen, f);
+		if(data)
+			fprintf(f, "%s=%s\n", want, data);
+		fflush(f);
+		fclose(f);
+		remove(file);
+		rename(tmp, file);
 	}
-	if(keep)
-		fwrite(keep, 1, keepLen, f);
-	if(data)
-		fprintf(f, "%s=%s\n", want, data);
-	fclose(f);
 	free(keep);
 	return 1;
 }
@@ -338,10 +370,15 @@ size_t OsCommon_SjisToUtf8(const char* sjis, char* out, size_t n, OsCommon_SjisL
 {
 	size_t o = 0;
 	const uint8_t* s = (const uint8_t*)sjis;
+	if(!s || !out || n == 0)
+	{
+		if(out && n) out[0] = 0;
+		return 0;
+	}
 	while(*s && o + 4 < n)
 	{
 		uint32_t cp;
-		int u8 = gOsTextUtf8 ? OsCommon_Utf8SeqLen(s) : 0;
+		int u8 = (gOsTextUtf8 && !gOsTextGbk) ? OsCommon_Utf8SeqLen(s) : 0;
 		if(u8)
 		{
 			// script text in UTF-8 mode: already what the caller wants
@@ -355,6 +392,11 @@ size_t OsCommon_SjisToUtf8(const char* sjis, char* out, size_t n, OsCommon_SjisL
 			cp = *s++;
 			if(cp == '\\')
 				cp = 0x5c; // the backslash stays U+005C (Shift-JIS 0x5c is the yen sign in JIS X 0201; the paths need the separator)
+		}
+		else if(gOsTextGbk && *s >= 0x81 && *s <= 0xfe && s[1])
+		{
+			cp = OsCommon_GbkLookup ? OsCommon_GbkLookup((uint16_t)((s[0] << 8) | s[1])) : 0xfffd;
+			s += 2;
 		}
 		else if(*s >= 0xa1 && *s <= 0xdf)
 		{

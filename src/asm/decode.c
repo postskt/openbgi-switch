@@ -201,12 +201,19 @@ static const char* Formats(int op, EngineGen_t gen)
 		case 0x0a: return "z";
 		case 0x0b: return "i";
 		case 0x0c: return "zq";
+		case 0x0d: return "s";
+		case 0x0e: return "hs";
+		case 0x13: return "r";
 		case 0x15: return (gen == GEN_COUNT || gen >= GEN_1_667) ? "k?" : "k";
 		case 0x0f:
 		case 0x19:
 		case 0x1d:
-		case 0x1e: return "L";
-		case 0x12: return "S";
+		case 0x1e:
+		case 0xe4:
+		case 0xe5:
+		case 0xe6:
+		case 0xe7: return (op >= 0xe4) ? "Ls" : "L";
+		case 0x12: return "s";
 		case 0x18: return "w";
 		case 0x1a:
 		case 0x1b: return "Ls";
@@ -303,8 +310,57 @@ int Asm_Decode(const uint8_t* area, uint32_t size, uint32_t off, EngineGen_t gen
 		out->len = p - off;
 		return 1;
 	}
-	if(out->op >= 0x80 || !Defined(0, out->op, gen))
+	if((out->op >= 0x80 && !(gen >= GEN_1_670 && out->op >= 0xe3 && out->op <= 0xe7)) || !Defined(0, out->op, gen))
 		return 0; // an unknown family byte, or a base opcode the generation lacks
+	if(out->op == 0x03 && (gen == GEN_COUNT || gen >= GEN_1_670))
+	{
+		uint8_t tag;
+		if(p >= size)
+			return 0;
+		tag = area[p++];
+		out->kinds[0] = ASM_OPD_IMM8;
+		out->v[0] = tag;
+		out->count = 1;
+		if(tag & 0x80u)
+		{
+			if(!(tag & 0x7cu))
+			{
+				uint32_t immLen = 1u << (tag & 3u);
+				if(p + immLen > size)
+					return 0;
+				p += immLen;
+			}
+		}
+		else
+		{
+			uint32_t cnt = (uint32_t)tag + 1u;
+			for(uint32_t j = 0; j < cnt; j++)
+			{
+				int64_t dummy = 0;
+				uint32_t n = 0;
+				if(!ReadSleb(area + p, size - p, &dummy, &n))
+					return 0;
+				p += n;
+			}
+		}
+		out->len = p - off;
+		return 1;
+	}
+	if(out->op == 0xe3 && (gen == GEN_COUNT || gen >= GEN_1_670))
+	{
+		uint32_t cnt;
+		if(p >= size)
+			return 0;
+		cnt = (uint32_t)area[p++] + 1u;
+		out->kinds[0] = ASM_OPD_COUNT;
+		out->v[0] = (int64_t)cnt;
+		out->count = 1;
+		if(p + cnt * 2u > size)
+			return 0;
+		p += cnt * 2u;
+		out->len = p - off;
+		return 1;
+	}
 	fmt = Formats(out->op, gen);
 	for(i = 0; fmt[i]; i++)
 	{

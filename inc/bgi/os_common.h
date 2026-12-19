@@ -32,8 +32,12 @@ int OsCommon_RegFileDeleteKey(const char* file, const char* key);               
 typedef uint32_t (*OsCommon_SjisLookup_t)(uint16_t sjis);
 size_t OsCommon_SjisToUtf8(const char* sjis, char* out, size_t n, OsCommon_SjisLookup_t lookup);
 
-// the text encoding of OS_SetTextEncoding (1 = UTF-8), and the character decoding the font back ends share
+// the text encoding of OS_SetTextEncoding (1 = UTF-8, 2 = GBK), and the character decoding the font back ends share
 extern int gOsTextUtf8;
+extern int gOsTextGbk; // 1 in GBK mode (code page 936, the Chinese-patched games)
+/* the GBK double-byte -> Unicode lookup the back end sets at start-up
+ * (NULL: the double-byte codes draw as U+FFFD) */
+extern OsCommon_SjisLookup_t OsCommon_GbkLookup;
 int OsCommon_Utf8SeqLen(const uint8_t* s);                                         // the length of a well-formed UTF-8 sequence at s, else 0
 uint32_t OsCommon_Utf8Decode(const uint8_t* u, int* outLen);                       // one sequence to its code point; *outLen = bytes taken
 uint32_t OsCommon_CodePoint(const char* s, int len, OsCommon_SjisLookup_t lookup); // the code point of a `len`-byte character in the text encoding

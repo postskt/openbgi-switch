@@ -30,7 +30,7 @@
 #include "bgi/version.h"
 #include "bgi/picture.h"
 
-#define LOAD_BUFFER 0x2000000 // 32 MB: the engine's load buffer
+#define LOAD_BUFFER 0x2000000 // 32 MB default; larger CGs grow dynamically via LoadFile(NULL, ...)
 
 /* "90 10": load an image file into a slot.  The loader's cache is consulted
  * first; a Windows BMP is decoded directly, anything else must be a raw
@@ -42,24 +42,37 @@
  * this code. */
 int BmpOp_LoadFile(int slot, const char* arc, const char* name)
 {
-	uint8_t* buf = (uint8_t*)BGI_Alloc(LOAD_BUFFER);
-	uint32_t size = 0;
-	int r;
-
-	if(!Loader_CacheLookup(buf, &size, arc, name))
-	{
-		size = LoadFile(buf, arc, name);
-		Loader_CacheAdd(arc, name, buf, size);
-	}
-	if(size == 0)
+	uint32_t size=0;
+    int r;
+    uint8_t *buf;
+    if(Loader_CacheLookup(NULL,&size,arc,name)) {
+        buf=BGI_Alloc(size);
+        if(!Loader_CacheLookup(buf,&size,arc,name)) { BGI_Free(buf); return (int)0x80000008; }
+    } else {
+        // DecodeRange grows this buffer once. Do not read the archive twice.
+        uint32_t cap=16;
+        if(gEngine->gen < GEN_1_69_472) {
+            uint32_t n=GetFileSizeFast(arc,name);
+            if(!n || n>0x10000000u) return (int)0x80000008;
+            cap=n+48;
+        }
+        uint8_t* first=BGI_Calloc(cap);
+        void* dst=first;
+        size=LoadFileCap(&dst,cap,arc,name);
+        buf=dst;
+        if(first!=buf) BGI_Free(first);
+        if(size>0x10000000u) size=0;
+        if(size) Loader_CacheAdd(arc,name,buf,size);
+    }
+    if(size == 0)
 	{
 		BGI_Free(buf);
 		return (int)(intptr_t)name; // the original returns the dead `name` argument here
 	}
-	r = BmpOp_DecodeBmp(slot, buf);
+	r = BmpOp_DecodeBmpSized(slot, buf,size);
 	if(r == (int)0x80000001) // not a BMP: try the raw image
 	{
-		switch(BmpOp_PutRaw(slot, buf))
+		switch(BmpOp_PutRawSized(slot,&buf,size,1))
 		{
 			case 0: r = 0; break;
 			case 1: r = (int)0x80000004; break;
@@ -74,12 +87,13 @@ int BmpOp_LoadFile(int slot, const char* arc, const char* name)
 // "92 1F": a Windows BMP file of the file system (not an archive) into a slot; the decoder's result, -1 when the file cannot be read
 int BmpOp_LoadLocal(int slot, const char* path)
 {
-	uint8_t* buf = (uint8_t*)BGI_Alloc(LOAD_BUFFER);
-	int r = -1;
-
-	if(ReadWholeFile(buf, NULL, path) > 0)
-		r = BmpOp_DecodeBmp(slot, buf);
-	BGI_Free(buf);
+	uint32_t size=GetFileSizeFast(NULL,path);
+    if(!size || size>0x10000000u) return -1;
+    uint8_t* buf=BGI_Alloc(size);
+    int r=-1;
+    if(ReadWholeFile(buf,NULL,path)==size)
+        r=BmpOp_DecodeBmpSized(slot,buf,size);
+    BGI_Free(buf);
 	return r;
 }
 
@@ -88,8 +102,14 @@ int BmpOp_LoadLocal(int slot, const char* path)
  * 0x80000001 not a BMP, ..2 not a 40-byte BITMAPINFOHEADER, ..3 planes
  * != 1, ..4 unsupported depth, ..5 compressed, ..6 empty, ..7 the manager
  * refused. */
-int BmpOp_DecodeBmp(int slot, const void* data)
+int BmpOp_DecodeBmp(int slot,const void* data)
 {
+    return BmpOp_DecodeBmpSized(slot,data,UINT32_MAX);
+}
+
+int BmpOp_DecodeBmpSized(int slot,const void* data,uint32_t size)
+{
+    if(!data || size<2) return (int)0x80000001;
 	const uint8_t* d = (const uint8_t*)data;
 	uint32_t w, h, bpp, rowBytes, srcOff, y;
 	int mode, ok;
@@ -97,7 +117,8 @@ int BmpOp_DecodeBmp(int slot, const void* data)
 
 	if(d[0] != 'B' || d[1] != 'M')
 		return (int)0x80000001;
-	if(*(const uint32_t*)(d + 0xe) != 0x28) // biSize
+	if(size<54) return (int)0x80000006;
+    if(*(const uint32_t*)(d + 0xe) != 0x28) // biSize
 		return (int)0x80000002;
 	if(*(const uint16_t*)(d + 0x1a) != 1) // biPlanes
 		return (int)0x80000003;
@@ -114,12 +135,13 @@ int BmpOp_DecodeBmp(int slot, const void* data)
 		return (int)0x80000005;
 	w = *(const uint32_t*)(d + 0x12);
 	h = *(const uint32_t*)(d + 0x16);
-	if(w == 0 || h == 0)
+	if(!w || !h || w>32768 || h>32768 || (uint64_t)w*h*(bpp==24?4:bpp/8)>0x10000000u)
 		return (int)0x80000006;
 	// the file's rows are bottom-up and padded to four bytes; the manager
 	// wants packed top-down rows
 	rowBytes = w * (bpp >> 3);
-	pixels = (uint8_t*)BGI_Alloc((size_t)rowBytes * h);
+	if((uint64_t)((rowBytes+3)&~3u)*h+*(const uint32_t*)(d+10)>size) return (int)0x80000006;
+    pixels = (uint8_t*)BGI_Alloc((size_t)rowBytes * h);
 	srcOff = 0;
 	for(y = 0; y < h; y++)
 	{
@@ -211,22 +233,43 @@ static int RawHeaderMode(const uint8_t* d)
 
 /* Put a raw image into a slot, in the mode RawHeaderMode gives.  0 ok, 1
  * unsupported depth, 2 the manager refused. */
-int BmpOp_PutRaw(int slot, const void* data)
+int BmpOp_PutRaw(int slot,const void* data)
 {
-	const uint8_t* d = (const uint8_t*)data;
-	uint32_t bpp = *(const uint16_t*)(d + 4);
-	uint32_t w = *(const uint16_t*)d, h = *(const uint16_t*)(d + 2);
-	int mode = RawHeaderMode(d), r;
-	uint8_t* buf;
+    uint8_t *view=(uint8_t*)data;
+    return BmpOp_PutRawSized(slot,&view,UINT32_MAX,0);
+}
 
-	if(mode < 0)
-		return 1;
-	buf = (uint8_t*)BGI_Alloc((size_t)(bpp >> 3) * h * w + 0x10);
-	if(!RawImage_Unpack(buf, data))
-		r = 1;
-	else
-		r = BmpMgr_PutPixels(gBmpMgr, slot, *(const uint16_t*)buf, *(const uint16_t*)(buf + 2), mode, buf + 0x10) ? 0 : 2;
-	/* 1.529 on: the header word at +0xA set to 1 flags a base size in the
+int BmpOp_PutRawSized(int slot,uint8_t** data,uint32_t size,int own)
+{
+    if(!data || !*data || size<16) return 1;
+    const uint8_t* d=*data;
+    uint32_t bpp=*(const uint16_t*)(d+4),fmt=*(const uint16_t*)(d+6);
+    uint32_t w=*(const uint16_t*)d,h=*(const uint16_t*)(d+2);
+    int mode=RawHeaderMode(d), r;
+    if(mode<0 || fmt>1 || !w || !h || w>32768 || h>32768) return 1;
+    uint64_t bytes=(uint64_t)w*h*(bpp/8);
+    if(bytes+16>size || (uint64_t)w*h*ModeBytes(mode)>0x10000000u) return 1;
+    uint8_t *buf=NULL;
+    if(fmt==1) {
+        buf=BGI_Alloc(bytes+16);
+        RawImage_Unfilter(buf,d);
+    }
+    const uint8_t *pixels=(buf?buf:d)+16;
+    if(own && !fmt && bytes>=1048576 && bpp==32) {
+        r=BmpMgr_AdoptRaw(gBmpMgr,slot,w,h,mode,*data)?0:2;
+        if(!r) *data=NULL;
+    } else if(mode==PM_RGB32 && bpp==32) {
+        // Kind 7 has four bytes per pixel even though its alpha is ignored.
+        Bmp_t dest;
+        r=2;
+        if(BmpMgr_Create(gBmpMgr,slot,w,h,mode) && BmpMgr_GetInfo(gBmpMgr,&dest,slot)) {
+            memcpy(dest.pixels,pixels,bytes);
+            r=0;
+        }
+    } else {
+        r=BmpMgr_PutPixels(gBmpMgr,slot,w,h,mode,pixels)?0:2;
+    }
+    /* 1.529 on: the header word at +0xA set to 1 flags a base size in the
 	 * words at +0xC / +0xE (see BmpSlot_t) */
 	if(r == 0 && *(const uint16_t*)(d + 0xa) == 1)
 		BmpMgr_SetBaseSize(gBmpMgr, slot, *(const uint16_t*)(d + 0xc), *(const uint16_t*)(d + 0xe));
@@ -256,7 +299,18 @@ int BmpOp_CreateLikeFile(int slot, const char* arc, const char* name)
 		case 3: return (int)BMP_ERR_NOT_BG;
 		default: return -1;
 	}
-	if(BGI_IsCbg(hdr))
+	RawImageHeader_t mtRaw;
+	if(BGI_IsCbgMt(hdr))
+	{
+		uint32_t cw = 0, ch = 0, cbpp = 0;
+		BGI_CbgGetInfo(hdr, &cw, &ch, &cbpp);
+		memset(&mtRaw, 0, sizeof(mtRaw));
+		mtRaw.width = (uint16_t)cw;
+		mtRaw.height = (uint16_t)ch;
+		mtRaw.bpp = cbpp;
+		h = (const uint8_t*)&mtRaw;
+	}
+	else if(BGI_IsCbg(hdr))
 		h = hdr + 0x10; // the raw image header the decoder would produce
 	else
 	{

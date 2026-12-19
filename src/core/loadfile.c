@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /*
  * This file is part of OpenBGI (https://openbgi.net).
  * SPDX-License-Identifier: GPL-2.0-only
@@ -65,12 +66,52 @@ int Arc_Exists(const char* arcPath, const char* name)
 
 static uint32_t LoadFileDecoded(void* buf, const char* arc, const char* name);
 static uint32_t GetFileSizeDecoded(const char* arc, const char* name);
+static uint32_t DecodedLimit(void);
+
+static void** gLoadGrowPtr = NULL;
+static uint32_t gLoadGrowCap = 0;
+
+uint32_t LoadFileCap(void** pBuf, uint32_t cap, const char* arc, const char* name)
+{
+	void** prevPtr = gLoadGrowPtr;
+	uint32_t prevCap = gLoadGrowCap;
+	uint32_t r;
+	gLoadGrowPtr = pBuf;
+	gLoadGrowCap = cap;
+	BgiTryFrame_t frame;
+    if(BGI_TRY(frame)) {
+        r = LoadFile(pBuf ? *pBuf : NULL, arc, name);
+        BGI_END_TRY(frame);
+    } else {
+        gLoadGrowPtr = prevPtr;
+        gLoadGrowCap = prevCap;
+        BGI_ThrowInt(frame.value);
+    }
+	gLoadGrowPtr = prevPtr;
+	gLoadGrowCap = prevCap;
+	return r;
+}
 
 /* Load a whole file into buf (which must be large enough: GetFileSize_
  * says how large), prompting for the disc until it is found, and decode
  * DSC / CompressedBG data in place - from 1.69 build 472 on through a
  * buffer of its own (LoadFileDecoded).  The bytes in buf.  Throws when the
  * file is missing and there is no disc to ask for, or the user aborts. */
+static void LogLoadFail(const char* arc, const char* name, int r)
+{
+	static int s_loadFailLogs = 0;
+	if(s_loadFailLogs >= 25 || !name)
+		return;
+	if(strstr(name, "BGIError.txt") || strstr(name, ".sud"))
+		return;
+	extern void OsSwitch_BootLog(const char* msg);
+	char lbuf[160];
+	snprintf(lbuf, sizeof(lbuf), "[LoadFail] arc=%s name=%s r=%d",
+		arc ? arc : "(null)", name, r);
+	OsSwitch_BootLog(lbuf);
+	s_loadFailLogs++;
+}
+
 uint32_t LoadFile(void* buf, const char* arc, const char* name)
 {
 	uint32_t n;
@@ -78,8 +119,18 @@ uint32_t LoadFile(void* buf, const char* arc, const char* name)
 	uint32_t* hdr = (uint32_t*)buf;
 
 	if(gEngine->gen >= GEN_1_69_472)
-		return LoadFileDecoded(buf, arc, name);
-	hdr[0] = hdr[1] = hdr[2] = hdr[3] = 0; // so that the magic tests fail on an empty read
+	{
+		n = LoadFileDecoded(buf, arc, name);
+		if(n == 0 || n >= 0x80000000u)
+			LogLoadFail(arc, name, (int)n);
+		return n;
+	}
+	if(!buf) return GetFileSize_(arc,name);
+    if(gLoadGrowPtr) {
+        uint32_t stored=GetFileSizeFast(arc,name);
+        if(stored>DecodedLimit() || stored>gLoadGrowCap) return 0;
+    }
+    hdr[0] = hdr[1] = hdr[2] = hdr[3] = 0; // so that the magic tests fail on an empty read
 	n = ReadWholeFile(buf, gBaseDir, name);
 	if(!arc)
 	{
@@ -95,6 +146,8 @@ uint32_t LoadFile(void* buf, const char* arc, const char* name)
 	else if(!n)
 	{
 		char path[0x104];
+		if(name[0] == '.')
+			return 0;
 		PathJoin(path, gBaseDir, arc);
 		n = Arc_Read(buf, path, name);
 		while(n == ARC_ERR_OPEN || n == ARC_ERR_NOT_FOUND)
@@ -116,20 +169,53 @@ uint32_t LoadFile(void* buf, const char* arc, const char* name)
 	{
 		PixBuf_t tmp;
 		uint8_t* out;
-		PixBuf_Ctor(&tmp);
-		out = PixBuf_Alloc(&tmp, BGI_DscOutSize(buf));
+		uint32_t outSize = BGI_DscOutSize(buf);
+		if(!outSize || outSize > DecodedLimit()) return 0;
+        PixBuf_Ctor(&tmp);
+		out = PixBuf_Alloc(&tmp, outSize);
 		n = BGI_DscDecode(buf, out);
-		memcpy(buf, out, n);
+		if(gLoadGrowPtr && n > gLoadGrowCap && n <= DecodedLimit())
+		{
+			uint8_t* grown = (uint8_t*)BGI_Alloc(n);
+			if(grown)
+			{
+				memcpy(grown, out, n);
+				*gLoadGrowPtr = grown;
+				gLoadGrowCap = n;
+			}
+		}
+		else
+			memcpy(buf, out, n);
 		PixBuf_Dtor(&tmp);
 	}
 	else if(BGI_IsCbg(buf))
 	{
-		uint32_t size = BGI_CbgOutSize(buf);
+		if(n<0x30) return 0;
+        uint32_t w,h,bits;
+        BGI_CbgGetInfo(buf,&w,&h,&bits);
+        bits &= 65535;
+        if(!w || !h || w>32768 || h>32768 || (bits!=8 && bits!=16 && bits!=24 && bits!=32)) return 0;
+        uint32_t size = BGI_CbgOutSize(buf);
+        if(16ull+(uint64_t)w*h*(bits/8)>DecodedLimit()) return 0;
 		uint8_t* out = (uint8_t*)BGI_Alloc(size);
-		if(BGI_CbgDecode(buf, out) == 0)
+		if(BGI_CbgDecode(buf, out, n) == 0)
 		{
-			memcpy(buf, out, size);
-			n = size;
+			if(gLoadGrowPtr && size > gLoadGrowCap && size <= DecodedLimit())
+			{
+				uint8_t* grown = out;
+				if(grown)
+				{
+					out = NULL;
+					*gLoadGrowPtr = grown;
+					gLoadGrowCap = size;
+					n = size;
+				}
+			}
+			else
+			{
+				memcpy(buf, out, size);
+				n = size;
+			}
 		}
 		BGI_Free(out); // a CompressedBG that does not decode is left as stored
 	}
@@ -145,9 +231,18 @@ int LoadFileRange(void* buf, const char* arc, const char* name, uint32_t off, ui
 	uint32_t a;
 	char path[0x104];
 	if(r != 1)
+	{
+		if(r != 0)
+			LogLoadFail(arc, name, r);
 		return r;
+	}
 	if(!arc)
-		return ReadFileEx(buf, NULL, gAltDir, name, off, size);
+	{
+		r = ReadFileEx(buf, NULL, gAltDir, name, off, size);
+		if(r != 0)
+			LogLoadFail(arc, name, r);
+		return r;
+	}
 	PathJoin(path, gBaseDir, arc);
 	a = Arc_ReadRange(buf, path, name, off, size);
 	if((a == ARC_ERR_OPEN || a == ARC_ERR_NOT_FOUND) && DriveReady(gAltDir))
@@ -158,11 +253,14 @@ int LoadFileRange(void* buf, const char* arc, const char* name, uint32_t off, ui
 	switch(a) // the archive codes mapped to those of ReadFileEx
 	{
 		case ARC_ERR_OPEN:
-		case ARC_ERR_NOT_FOUND: return 1;
-		case ARC_ERR_RANGE: return 2;
-		case ARC_ERR_OFFSET: return 3;
-		default: return 0;
+		case ARC_ERR_NOT_FOUND: r = 1; break;
+		case ARC_ERR_RANGE: r = 2; break;
+		case ARC_ERR_OFFSET: r = 3; break;
+		default: r = 0; break;
 	}
+	if(r != 0)
+		LogLoadFail(arc, name, r);
+	return r;
 }
 
 /* ---- the decoded readers of 1.69 build 472 on ----
@@ -177,11 +275,7 @@ int LoadFileRange(void* buf, const char* arc, const char* name, uint32_t off, ui
 // the largest file the decoded readers take, as stored and as a decoded DSC stream
 static uint32_t DecodedLimit(void)
 {
-	if(gEngine->gen <= GEN_1_69_472)
-		return 0x2800000u; // 40 MB
-	if(gEngine->gen == GEN_1_494)
-		return 0x3000000u; // 48 MB
-	return 0x4000000u;     // 64 MB from 1.529
+	return 0x10000000u; // 256 MB: safely accommodates 5K+ animation sheets while blocking corrupt headers
 }
 
 // n bytes for a file as stored, with a zeroed tail so that the header tests never read past the data
@@ -212,6 +306,11 @@ static int DecodeRange(void* dst, const uint8_t* src, uint32_t srcSize, uint32_t
 		total = BGI_DscOutSize(src);
 		if(total > DecodedLimit())
 			return 6;
+		if(!dst && off == 0 && size == 0)
+		{
+			if(out) *out = total;
+			return 0;
+		}
 		tmp = (uint8_t*)BGI_Alloc(total);
 		if(BGI_DscDecode(src, tmp) != total)
 		{
@@ -222,13 +321,47 @@ static int DecodeRange(void* dst, const uint8_t* src, uint32_t srcSize, uint32_t
 	}
 	else if(BGI_IsCbg(src))
 	{
-		const CbgHeader_t* h = (const CbgHeader_t*)src;
-		uint32_t bpp = h->bpp & 0xffffu;
+		uint32_t cw = 0, ch = 0, bpp = 0;
+		if(srcSize<0x30) return 5;
+        BGI_CbgGetInfo(src, &cw, &ch, &bpp);
+		bpp &= 0xffffu;
+        if(!cw || !ch || cw>32768 || ch>32768 || (bpp!=8 && bpp!=16 && bpp!=24 && bpp!=32)) return 6;
+        if(BGI_IsCbgMt(src)) {
+            const CbgMtHeader_t* mt=(const CbgMtHeader_t*)src;
+            uint32_t rows=mt->stripHeight ? mt->stripHeight : ch;
+            uint32_t count=1+(ch-1)/rows;
+            if(count>(srcSize-48)/4) return 5;
+            const uint32_t* offsets=(const uint32_t*)(src+48);
+            for(uint32_t i=0;i<count;i++)
+                if(offsets[i]>srcSize-4 || offsets[i]<48+count*4) return 5;
+        } else {
+            const CbgHeader_t* header=(const CbgHeader_t*)src;
+            if(header->version!=2 && (header->encLen>srcSize-48 || header->interLen>DecodedLimit())) return 5;
+        }
+		uint64_t total64 = 0x10ull + (uint64_t)cw * (uint64_t)ch * (bpp == 24 ? 4ull : (uint64_t)(bpp >> 3));
 		uint8_t* to;
-		total = 0x10u + (uint32_t)h->width * h->height * (bpp == 24 ? 4 : bpp >> 3);
+		if(total64 == 0x10ull || total64 > DecodedLimit())
+			return 6;
+		total = (uint32_t)total64;
+		if(!dst && off == 0 && size == 0)
+		{
+			if(out) *out = total;
+			return 0;
+		}
+		if(dst && off == 0 && size == 0 && gLoadGrowPtr && total > gLoadGrowCap && total <= DecodedLimit())
+		{
+			void* grown = malloc((size_t)total+16);
+            if(!grown) { BGI_Free(tmp); return 6; }
+			if(grown)
+			{
+				dst = grown;
+				*gLoadGrowPtr = grown;
+				gLoadGrowCap = total;
+			}
+		}
 		direct = dst && off == 0 && size == 0;
 		to = direct ? (uint8_t*)dst : (tmp = (uint8_t*)BGI_Calloc(total));
-		if(BGI_CbgDecode(src, to) != 0)
+		if(BGI_CbgDecode(src, to, srcSize) != 0)
 		{
 			BGI_Free(tmp);
 			return 5;
@@ -236,10 +369,23 @@ static int DecodeRange(void* dst, const uint8_t* src, uint32_t srcSize, uint32_t
 		data = to;
 	}
 	if(off == 0 && size == 0)
+	{
 		size = total;
+		if(dst && gLoadGrowPtr && total > gLoadGrowCap && total <= DecodedLimit())
+		{
+			void* grown = malloc((size_t)total+16);
+            if(!grown) { BGI_Free(tmp); return 6; }
+			if(grown)
+			{
+				dst = grown;
+				*gLoadGrowPtr = grown;
+				gLoadGrowCap = total;
+			}
+		}
+	}
 	if(size == 0 || size > total)
 		r = 3;
-	else if(off + size > total)
+	else if(off > total - size)
 		r = 2;
 	else
 	{
@@ -362,6 +508,8 @@ static uint32_t LoadFileDecoded(void* buf, const char* arc, const char* name)
 	}
 	if(n)
 		return n;
+	if(name[0] == '.')
+		return 0;
 	PathJoin(path, gBaseDir, arc);
 	n = ArcReadDecoded(buf, path, name, 0, 0);
 	while(n == ARC_ERR_OPEN || n == ARC_ERR_NOT_FOUND)
@@ -702,7 +850,7 @@ int FindFiles(char** out, const char* pattern, int recurse, const char* prefix, 
 		}
 		else
 		{
-			if(out)
+			if(out && count < max) // a max of 0 or less enumerates nothing (Yubisaki Connection's boot passes 0)
 			{
 				if(prefix)
 					sprintf(*out, "%s%s", prefix, fd.name);
@@ -712,7 +860,7 @@ int FindFiles(char** out, const char* pattern, int recurse, const char* prefix, 
 			}
 			count++;
 		}
-	} while(OS_FindNext(h, &fd) && count < max);
+	} while(OS_FindNext(h, &fd) && (max < 0 || count < max)); // a negative max counts without a bound ("80 24")
 	OS_FindClose(h);
 	return count;
 }
